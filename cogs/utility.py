@@ -1,0 +1,793 @@
+"""Utility commands: help panel, avatar, banner, userinfo, serverinfo, ping, poll."""
+
+import platform
+import time
+import discord
+from discord import app_commands
+from discord.ext import commands
+from utils.db import get_guild_settings
+from utils.helpers import make_embed, pad_lines
+
+CATEGORY_META = {
+    "Utility": ("<:tools:1577265706192470158>", "Utility", "Everyday tools, profiles & polls", discord.Color.blurple()),
+    "Moderation": ("<a:Shielddd:1577266240777486386>", "Moderation", "Keep the server clean & orderly", discord.Color.orange()),
+    "Security": ("<a:Checklock:1577266560806948904>", "Security", "Auto-mod & audit logging", discord.Color.red()),
+    "Fun": ("<a:game_xd:1577266925954797599>", "1v1 & Duel Games", "RPS, Tic-Tac-Toe, Connect 4 & Duel", discord.Color.gold()),
+    "Games": ("🕹️", "Party & Strategy", "Wordle, Trivia, Checkers, Mines & Imposter", discord.Color.purple()),
+    "Community": ("🎁", "Community", "Giveaways & server role directory", discord.Color.magenta()),
+    "Chat": ("💬", "Chat", "English & Hinglish conversation settings", discord.Color.green()),
+}
+
+
+def _format_cmd_signature(cmd: app_commands.Command) -> str:
+    """Format a slash command with its required <arg> and optional [arg] parameters."""
+    params = [
+        f"<{p.name}>" if p.required else f"[{p.name}]"
+        for p in cmd.parameters
+    ]
+    return f"/{cmd.name}" + (f" {' '.join(params)}" if params else "")
+
+
+def _build_help_embed(bot: commands.Bot, category: str | None = None) -> discord.Embed:
+    """Build a clean, well-formatted command panel embed."""
+    grouped: dict[str, list[app_commands.Command]] = {name: [] for name in CATEGORY_META}
+    for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
+        cog_name = cmd.binding.__class__.__name__ if cmd.binding else "Utility"
+        grouped.setdefault(cog_name, []).append(cmd)
+
+    if category and category in CATEGORY_META:
+        emoji, title, subtitle, color = CATEGORY_META[category]
+        cmds = grouped.get(category, [])
+        lines = [
+            f"<a:arrow_nc:1457455994438287505> **`{_format_cmd_signature(c)}`**\n\u3000{c.description}"
+            for c in cmds
+        ] or ["No commands available."]
+        embed = make_embed(
+            f"{emoji} {title}  •  {len(cmds)} commands",
+            f"*{subtitle}*\n\u200b\n" + "\n\n".join(lines) + "\n\u200b",
+            color,
+        )
+        embed.set_footer(text="<required>   •   [optional]   •   Use the dropdown below to switch categories")
+    else:
+        total = sum(len(v) for v in grouped.values())
+        embed = make_embed(
+            "Evermore — Command Panel",
+            f"Browse all **{total}** slash commands below, or pick a category tab for full usage.",
+            discord.Color.blurple(),
+        )
+        for cog_name, (emoji, title, _, _) in CATEGORY_META.items():
+            cmds = grouped.get(cog_name, [])
+            if cmds:
+                lines = [f"<a:arrow_nc:1457455994438287505> `/{c.name}` — {c.description}" for c in cmds]
+                embed.add_field(
+                    name=f"{emoji} {title} ({len(cmds)})",
+                    value="\n".join(lines),
+                    inline=False,
+                )
+        embed.set_footer(text="Tip: Click a category button below to see command parameters.")
+
+    if bot.user:
+        embed.set_thumbnail(url=bot.user.display_avatar.url)
+    return embed
+
+
+class CategorySelect(discord.ui.Select):
+    """Dropdown menu to switch between command categories."""
+
+    def __init__(self, bot: commands.Bot, author_id: int, active: str = "Utility") -> None:
+        self.bot = bot
+        self.author_id = author_id
+        options = [
+            discord.SelectOption(
+                label=title,
+                value=key,
+                emoji=emoji,
+                description=subtitle,
+                default=(key == active),
+            )
+            for key, (emoji, title, subtitle, _) in CATEGORY_META.items()
+        ]
+        super().__init__(placeholder="Select a category...", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Run `/help` to open your own command panel.", ephemeral=True)
+            return
+
+        selected = self.values[0]
+        for opt in self.options:
+            opt.default = opt.value == selected
+
+        await interaction.response.edit_message(
+            embed=_build_help_embed(self.bot, selected),
+            view=self.view,
+        )
+
+
+class HelpView(discord.ui.View):
+    """Interactive dropdown view for the /help command panel."""
+
+    def __init__(self, bot: commands.Bot, author_id: int, active: str = "Utility") -> None:
+        super().__init__(timeout=120)
+        self.add_item(CategorySelect(bot, author_id, active))
+
+
+POLL_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
+
+
+def _build_poll_embed(
+    question: str,
+    options: list[str],
+    votes: dict[int, int],
+    author: discord.abc.User,
+) -> discord.Embed:
+    """Render a clean poll embed with live progress bars and vote counts."""
+    total = len(votes)
+    counts = [sum(1 for v in votes.values() if v == i) for i in range(len(options))]
+    blocks: list[str] = []
+
+    for i, opt in enumerate(options):
+        count = counts[i]
+        pct = round((count / total) * 100) if total else 0
+        filled = round((pct / 100) * 12)
+        bar = "█" * filled + "░" * (12 - filled)
+        vote_word = "vote" if count == 1 else "votes"
+        blocks.append(
+            f"{POLL_EMOJIS[i]}  **{opt}**\n"
+            f"`{bar}`  **{pct}%**  ({count} {vote_word})"
+        )
+
+    embed = make_embed(
+        f"📊  {question}",
+        "\u200b\n" + "\n\n".join(blocks) + "\n\u200b",
+        discord.Color.gold(),
+    )
+    total_word = "vote" if total == 1 else "votes"
+    embed.set_footer(
+        text=f"Poll by {author.display_name}   •   {total} total {total_word}   •   Click a button to vote",
+        icon_url=author.display_avatar.url,
+    )
+    return embed
+
+
+class PollButton(discord.ui.Button):
+    """Button for a single poll option."""
+
+    def __init__(self, index: int, label_text: str) -> None:
+        super().__init__(
+            label=label_text[:45],
+            emoji=POLL_EMOJIS[index],
+            style=discord.ButtonStyle.secondary,
+        )
+        self.index = index
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: PollView = self.view  # type: ignore[assignment]
+        uid = interaction.user.id
+        if view.votes.get(uid) == self.index:
+            del view.votes[uid]
+        else:
+            view.votes[uid] = self.index
+
+        embed = _build_poll_embed(view.question, view.options, view.votes, view.author)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+
+class ViewVotersButton(discord.ui.Button):
+    """Ephemeral breakdown showing who voted for each option."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            label="View Voters",
+            emoji="👥",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: PollView = self.view  # type: ignore[assignment]
+        if not view.votes:
+            await interaction.response.send_message("No votes have been cast yet.", ephemeral=True)
+            return
+
+        embed = make_embed(f"👥  Voters — {view.question}", "", discord.Color.blurple())
+        for i, opt in enumerate(view.options):
+            voters = [f"<@{uid}>" for uid, choice in view.votes.items() if choice == i]
+            if voters:
+                shown = ", ".join(voters[:20])
+                if len(voters) > 20:
+                    shown += f" (+{len(voters) - 20} more)"
+                value = shown
+            else:
+                value = "*No votes*"
+            embed.add_field(name=f"{POLL_EMOJIS[i]}  {opt} ({len(voters)})", value=value, inline=False)
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+class PollView(discord.ui.View):
+    """Interactive button-based poll with live vote tracking."""
+
+    def __init__(self, question: str, options: list[str], author: discord.abc.User) -> None:
+        super().__init__(timeout=3600)
+        self.question = question
+        self.options = options
+        self.author = author
+        self.votes: dict[int, int] = {}
+        for i, opt in enumerate(options):
+            self.add_item(PollButton(i, opt))
+        self.add_item(ViewVotersButton())
+
+
+class Utility(commands.Cog):
+    """Server and user utility slash commands."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+
+    @app_commands.command(name="help", description="Open the command panel listing all commands.")
+    async def help_panel(self, interaction: discord.Interaction) -> None:
+        embed = _build_help_embed(self.bot, "Utility")
+        await interaction.response.send_message(embed=embed, view=HelpView(self.bot, interaction.user.id, "Utility"))
+
+    def _build_cmd_info_embed(self, cmd_name: str, prefix: str, requester: discord.abc.User) -> discord.Embed | None:
+        clean = cmd_name.lstrip("/.!").lower().strip()
+        slash_cmd = next((c for c in self.bot.tree.get_commands() if c.name == clean), None)
+        prefix_cmd = self.bot.get_command(clean)
+        if not slash_cmd and not prefix_cmd:
+            return None
+
+        display_name = slash_cmd.name if slash_cmd else prefix_cmd.name  # type: ignore[union-attr]
+        cog_name = (
+            slash_cmd.binding.__class__.__name__
+            if slash_cmd and slash_cmd.binding
+            else (prefix_cmd.cog.__class__.__name__ if prefix_cmd and prefix_cmd.cog else "Utility")
+        )
+        emoji, cat_title, _, color = CATEGORY_META.get(cog_name, ("✨", cog_name, "", discord.Color.blurple()))
+        description = slash_cmd.description if slash_cmd else (prefix_cmd.help or "No description.")  # type: ignore[union-attr]
+
+        embed = make_embed(f"{emoji} Command Info — `/{display_name}`", description, color)
+        embed.add_field(name="📂 Category", value=f"{emoji} {cat_title}", inline=True)
+
+        if slash_cmd:
+            embed.add_field(name="⚡ Slash Syntax", value=f"`{_format_cmd_signature(slash_cmd)}`", inline=True)
+        if prefix_cmd:
+            alias_str = f" (aliases: {', '.join(f'`{prefix}{a}`' for a in prefix_cmd.aliases)})" if prefix_cmd.aliases else ""
+            params_sig = _format_cmd_signature(slash_cmd).split(" ", 1)[1] if (slash_cmd and " " in _format_cmd_signature(slash_cmd)) else ""
+            p_usage = f"{prefix}{prefix_cmd.name}" + (f" {params_sig}" if params_sig else "")
+            embed.add_field(name="⌨️ Prefix Syntax", value=f"`{p_usage}`{alias_str}", inline=False)
+
+        if slash_cmd and slash_cmd.parameters:
+            param_lines = [
+                f"<a:arrow_nc:1457455994438287505> **`{p.name}`** (*{'Required' if p.required else 'Optional'}*) — {p.description or 'No details'}"
+                for p in slash_cmd.parameters
+            ]
+            embed.add_field(name="🧩 Parameters", value="\n".join(param_lines)[:1024], inline=False)
+
+        if self.bot.user:
+            embed.set_thumbnail(url=self.bot.user.display_avatar.url)
+        embed.set_footer(text=f"Requested by {requester.name}", icon_url=requester.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        return embed
+
+    @app_commands.command(name="info", description="View detailed usage, syntax, and parameters for any command.")
+    @app_commands.describe(command="The command name to inspect (e.g. ban, timeout, ship, help)")
+    async def cmd_info(self, interaction: discord.Interaction, command: str) -> None:
+        prefix = "!"
+        if interaction.guild:
+            settings = await get_guild_settings(interaction.guild.id)
+            prefix = settings.get("command_prefix") or "!"
+        embed = self._build_cmd_info_embed(command, prefix, interaction.user)
+        if not embed:
+            await interaction.response.send_message(f"Command `{command}` not found. Check `/help` for all commands.", ephemeral=True)
+            return
+        await interaction.response.send_message(embed=embed)
+
+    @cmd_info.autocomplete("command")
+    async def cmd_info_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        cur = current.lstrip("/").lower()
+        matches = [c.name for c in sorted(self.bot.tree.get_commands(), key=lambda x: x.name) if cur in c.name]
+        return [app_commands.Choice(name=f"/{name}", value=name) for name in matches[:25]]
+
+    @commands.command(name="info", aliases=["cmdinfo"])
+    async def prefix_cmd_info(self, ctx: commands.Context, command: str) -> None:
+        prefix = ctx.prefix or "!"
+        embed = self._build_cmd_info_embed(command, prefix, ctx.author)
+        if not embed:
+            await ctx.reply(f"Command `{command}` not found. Check `{prefix}help`.", delete_after=8)
+            return
+        await ctx.reply(embed=embed, mention_author=False)
+
+    @commands.command(name="help", aliases=["cmds", "commands"])
+    async def prefix_help(self, ctx: commands.Context) -> None:
+        embed = _build_help_embed(self.bot, "Utility")
+        await ctx.reply(embed=embed, view=HelpView(self.bot, ctx.author.id, "Utility"), mention_author=False)
+
+    def _build_ping_embed(self, requester: discord.abc.User, ws_ms: int, resp_ms: int) -> discord.Embed:
+        status = "🟢 Excellent" if ws_ms < 100 else "🟡 Good" if ws_ms < 200 else "🔴 High"
+        color = discord.Color.green() if ws_ms < 100 else discord.Color.gold() if ws_ms < 200 else discord.Color.red()
+        embed = make_embed("🏓  Pong!", "Live gateway & API response health.", color=color)
+        embed.add_field(
+            name="📡  Latency Stats",
+            value=pad_lines(
+                f"**WebSocket Latency:** `{ws_ms} ms`",
+                f"**Response Time (API):** `{resp_ms} ms`",
+                f"**Connection:** {status}",
+            ),
+            inline=False,
+        )
+        embed.set_footer(text=f"Requested by {requester.name}", icon_url=requester.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        return embed
+
+    @commands.command(name="ping")
+    async def prefix_ping(self, ctx: commands.Context) -> None:
+        ws_ms = round(self.bot.latency * 1000)
+        t0 = time.perf_counter()
+        msg = await ctx.reply(embed=self._build_ping_embed(ctx.author, ws_ms, 0), mention_author=False)
+        resp_ms = round((time.perf_counter() - t0) * 1000)
+        await msg.edit(embed=self._build_ping_embed(ctx.author, ws_ms, resp_ms))
+
+    @commands.command(name="avatar", aliases=["av", "pfp"])
+    async def prefix_avatar(self, ctx: commands.Context, user: discord.Member | None = None) -> None:
+        target = user or ctx.author
+        display_url = target.display_avatar.with_size(1024).url
+        links = [f"[Display Avatar]({display_url})"]
+        if isinstance(target, discord.Member) and target.guild_avatar and target.avatar:
+            links.append(f"[Global Avatar]({target.avatar.with_size(1024).url})")
+        color = target.color if isinstance(target, discord.Member) and target.color.value != 0 else discord.Color.blurple()
+        embed = make_embed(f"🖼️ {target.display_name}'s Avatar", "  •  ".join(links), color)
+        embed.set_author(name=str(target), icon_url=display_url)
+        embed.set_image(url=display_url)
+        embed.set_footer(text=f"Requested by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        await ctx.reply(embed=embed, mention_author=False)
+
+    @commands.command(name="banner")
+    async def prefix_banner(self, ctx: commands.Context, user: discord.User | None = None) -> None:
+        fetched = await self.bot.fetch_user((user or ctx.author).id)
+        if not fetched.banner:
+            await ctx.reply(
+                embed=make_embed("No Banner Found", f"**{fetched.display_name}** does not have a profile banner.", discord.Color.dark_grey()),
+                mention_author=False,
+            )
+            return
+        banner_url = fetched.banner.with_size(1024).url
+        embed = make_embed(f"🎨 {fetched.display_name}'s Banner", f"[Download Banner (1024px)]({banner_url})", discord.Color.blurple())
+        embed.set_author(name=str(fetched), icon_url=fetched.display_avatar.url)
+        embed.set_image(url=banner_url)
+        embed.set_footer(text=f"Requested by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        await ctx.reply(embed=embed, mention_author=False)
+
+    @commands.command(name="membercount", aliases=["mc"])
+    @commands.guild_only()
+    async def prefix_membercount(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        humans = sum(1 for m in ctx.guild.members if not m.bot)
+        bots = sum(1 for m in ctx.guild.members if m.bot)
+        total = ctx.guild.member_count or len(ctx.guild.members)
+        embed = make_embed(
+            f"👥  {ctx.guild.name} — Member Count",
+            f"**Members:** {humans:,}\n**Bots:** {bots:,}\n**Total:** {total:,}",
+            discord.Color.teal(),
+        )
+        if ctx.guild.icon:
+            embed.set_thumbnail(url=ctx.guild.icon.url)
+        embed.set_footer(text=f"Requested by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        await ctx.reply(embed=embed, mention_author=False)
+
+    def _build_botinfo_embed(self, requester: discord.abc.User, prefix: str) -> discord.Embed:
+        """Build a well-padded Bot Info embed."""
+        bot_user = self.bot.user
+        total_members = sum(g.member_count or 0 for g in self.bot.guilds)
+        total_cmds = len(self.bot.tree.get_commands())
+        latency_ms = round(self.bot.latency * 1000)
+        start_time = getattr(self.bot, "start_time", discord.utils.utcnow())
+
+        embed = make_embed(
+            "✨  Evermore — Bot Information",
+            "Custom-built all-in-one server companion crafted by **@lowkey.kanha**.",
+            discord.Color.teal(),
+        )
+        if bot_user:
+            embed.set_author(name=bot_user.name, icon_url=bot_user.display_avatar.url)
+            embed.set_thumbnail(url=bot_user.display_avatar.url)
+
+        embed.add_field(
+            name="🤖  Bot Identity",
+            value=pad_lines(
+                f"**Name:** {bot_user.mention if bot_user else 'Evermore'}   •   **ID:** `{bot_user.id if bot_user else 'Unknown'}`",
+                f"**Creator:** `@lowkey.kanha`   •   **Prefix:** `{prefix}`  &  `/`",
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="📊  Live Stats",
+            value=pad_lines(
+                f"**Servers:** `{len(self.bot.guilds)}`   •   **Users:** `{total_members:,}`",
+                f"**Commands:** `{total_cmds}`   •   **Ping:** `{latency_ms} ms`",
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="⚙️  System & Runtime",
+            value=pad_lines(
+                f"**Online Since:** {discord.utils.format_dt(start_time, style='R')}",
+                f"**Python:** `{platform.python_version()}`   •   **discord.py:** `{discord.__version__}`",
+            ),
+            inline=False,
+        )
+        embed.set_footer(text=f"Requested by {requester.name}", icon_url=requester.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        return embed
+
+    @commands.command(name="botinfo", aliases=["bi"])
+    async def prefix_botinfo(self, ctx: commands.Context) -> None:
+        prefix = "!"
+        if ctx.guild:
+            settings = await get_guild_settings(ctx.guild.id)
+            prefix = settings.get("command_prefix") or "!"
+        await ctx.reply(embed=self._build_botinfo_embed(ctx.author, prefix), mention_author=False)
+
+    @app_commands.command(name="ping", description="Check the bot's gateway & API response latency.")
+    async def ping(self, interaction: discord.Interaction) -> None:
+        ws_ms = round(self.bot.latency * 1000)
+        t0 = time.perf_counter()
+        await interaction.response.defer(ephemeral=True)
+        resp_ms = round((time.perf_counter() - t0) * 1000)
+        await interaction.followup.send(embed=self._build_ping_embed(interaction.user, ws_ms, resp_ms), ephemeral=True)
+
+    @app_commands.command(name="botinfo", description="View information and live stats about Evermore.")
+    async def botinfo(self, interaction: discord.Interaction) -> None:
+        prefix = "!"
+        if interaction.guild:
+            settings = await get_guild_settings(interaction.guild.id)
+            prefix = settings.get("command_prefix") or "!"
+        await interaction.response.send_message(embed=self._build_botinfo_embed(interaction.user, prefix))
+
+    @app_commands.command(name="avatar", description="View a user's profile picture.")
+    @app_commands.describe(user="The member whose avatar you want to view")
+    async def avatar(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member | None = None,
+    ) -> None:
+        target = user or interaction.user
+        display_url = target.display_avatar.with_size(1024).url
+        links = [f"[Display Avatar]({display_url})"]
+        if isinstance(target, discord.Member) and target.guild_avatar and target.avatar:
+            links.append(f"[Global Avatar]({target.avatar.with_size(1024).url})")
+
+        color = (
+            target.color
+            if isinstance(target, discord.Member) and target.color.value != 0
+            else discord.Color.blurple()
+        )
+        embed = make_embed(f"🖼️ {target.display_name}'s Avatar", "  •  ".join(links), color)
+        embed.set_author(name=str(target), icon_url=display_url)
+        embed.set_image(url=display_url)
+        embed.set_footer(
+            text=f"Requested by {interaction.user.name}",
+            icon_url=interaction.user.display_avatar.url,
+        )
+        embed.timestamp = discord.utils.utcnow()
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="banner", description="View a user's profile banner.")
+    @app_commands.describe(user="The user whose banner you want to view")
+    async def banner(
+        self,
+        interaction: discord.Interaction,
+        user: discord.User | None = None,
+    ) -> None:
+        target_id = (user or interaction.user).id
+        fetched = await self.bot.fetch_user(target_id)
+        if not fetched.banner:
+            await interaction.response.send_message(
+                embed=make_embed(
+                    "No Banner Found",
+                    f"**{fetched.display_name}** does not have a profile banner.",
+                    discord.Color.dark_grey(),
+                ),
+                ephemeral=True,
+            )
+            return
+
+        banner_url = fetched.banner.with_size(1024).url
+        embed = make_embed(
+            f"🎨 {fetched.display_name}'s Banner",
+            f"[Download Banner (1024px)]({banner_url})",
+            discord.Color.blurple(),
+        )
+        embed.set_author(name=str(fetched), icon_url=fetched.display_avatar.url)
+        embed.set_image(url=banner_url)
+        embed.set_footer(
+            text=f"Requested by {interaction.user.name}",
+            icon_url=interaction.user.display_avatar.url,
+        )
+        embed.timestamp = discord.utils.utcnow()
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="userinfo", description="View detailed info about a member.")
+    @app_commands.describe(user="The member to inspect")
+    async def userinfo(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member | None = None,
+    ) -> None:
+        target = user or interaction.user
+        color = (
+            target.color
+            if isinstance(target, discord.Member) and target.color.value != 0
+            else discord.Color.blurple()
+        )
+        embed = make_embed(
+            f"🔍 User Info: {target.name}",
+            f"Details about {target.mention}",
+            color,
+        )
+        embed.set_thumbnail(url=target.display_avatar.url)
+
+        embed.add_field(
+            name="🧾  Basic Info",
+            value=pad_lines(
+                f"**ID:** `{target.id}`",
+                f"**Username:** `{target.name}`",
+                f"**Display Name:** {target.display_name}",
+                f"**Bot:** {'Yes' if target.bot else 'No'}",
+            ),
+            inline=False,
+        )
+
+        created_rel = discord.utils.format_dt(target.created_at, style="R")
+        created_full = discord.utils.format_dt(target.created_at, style="f")
+        ts_lines = []
+        if isinstance(target, discord.Member) and target.joined_at:
+            joined_rel = discord.utils.format_dt(target.joined_at, style="R")
+            joined_full = discord.utils.format_dt(target.joined_at, style="f")
+            ts_lines.append(f"**Joined:** {joined_rel}  •  {joined_full}")
+        ts_lines.append(f"**Created:** {created_rel}  •  {created_full}")
+        embed.add_field(name="📅  Timestamps", value=pad_lines(*ts_lines), inline=False)
+
+        if isinstance(target, discord.Member):
+            boosting = (
+                f"Since {discord.utils.format_dt(target.premium_since, style='R')}"
+                if target.premium_since
+                else "No"
+            )
+            embed.add_field(name="⚡ Boosting", value=boosting, inline=False)
+
+            roles = [r.mention for r in target.roles if not r.is_default()]
+            if roles:
+                role_text = ""
+                shown = 0
+                for mention in roles:
+                    candidate = f"{role_text} {mention}".strip()
+                    if len(candidate) > 980:
+                        role_text += f" (+{len(roles) - shown} more)"
+                        break
+                    role_text = candidate
+                    shown += 1
+            else:
+                role_text = "None"
+            embed.add_field(name=f"🎭 Roles [{len(roles)}]", value=role_text, inline=False)
+
+            top_role = target.top_role.mention if not target.top_role.is_default() else "None"
+            embed.add_field(name="🏆 Top Role", value=top_role, inline=False)
+
+        embed.set_footer(
+            text=f"Requested by {interaction.user.name}",
+            icon_url=interaction.user.display_avatar.url,
+        )
+        embed.timestamp = discord.utils.utcnow()
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="serverinfo", description="View information about this server.")
+    @app_commands.guild_only()
+    async def serverinfo(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if not guild:
+            return
+
+        description = guild.description or (
+            f"🌙 Welcome to **{guild.name}**, a place where friendships flourish and creativity finds a home. ✨"
+        )
+        embed = make_embed("📊 Server Information", description, discord.Color.teal())
+        icon_url = guild.icon.url if guild.icon else None
+        embed.set_author(name=guild.name, icon_url=icon_url)
+        if icon_url:
+            embed.set_thumbnail(url=icon_url)
+
+        created_rel = discord.utils.format_dt(guild.created_at, style="R")
+        created_full = discord.utils.format_dt(guild.created_at, style="f")
+        embed.add_field(
+            name="📜  General Info",
+            value=pad_lines(
+                f"**Name:** {guild.name}",
+                f"**Server ID:** `{guild.id}`",
+                f"**Owner:** <@{guild.owner_id}>",
+                f"**Created:** {created_rel}  •  {created_full}",
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="👥  Members & Roles",
+            value=pad_lines(
+                f"**Members:** `{guild.member_count or 'Unknown'}`   •   **Roles:** `{len(guild.roles)}`",
+                f"**Verification:** `{guild.verification_level.name}`",
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="💎  Boost Status",
+            value=pad_lines(
+                f"**Level:** `{guild.premium_tier}`   •   **Boosts:** `{guild.premium_subscription_count}`",
+                f"**AFK Timeout:** `{guild.afk_timeout} sec`",
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="📁  Channels",
+            value=pad_lines(
+                f"**Text:** `{len(guild.text_channels)}`   •   **Voice:** `{len(guild.voice_channels)}`   •   **Categories:** `{len(guild.categories)}`",
+            ),
+            inline=False,
+        )
+        embed.set_footer(
+            text=f"Requested by {interaction.user.name}",
+            icon_url=interaction.user.display_avatar.url,
+        )
+        embed.timestamp = discord.utils.utcnow()
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="membercount", description="View the server's member count excluding bots.")
+    @app_commands.guild_only()
+    async def membercount(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if not guild:
+            return
+
+        humans = sum(1 for m in guild.members if not m.bot)
+        bots = sum(1 for m in guild.members if m.bot)
+        total = guild.member_count or len(guild.members)
+
+        embed = make_embed(
+            f"👥  {guild.name} — Member Count",
+            pad_lines(
+                f"**Members:** `{humans:,}`",
+                f"**Bots:** `{bots:,}`",
+                f"**Total:** `{total:,}`",
+            ),
+            discord.Color.teal(),
+        )
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        embed.set_footer(
+            text=f"Requested by {interaction.user.name}",
+            icon_url=interaction.user.display_avatar.url,
+        )
+        embed.timestamp = discord.utils.utcnow()
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="poll", description="Create a quick poll with up to 4 options.")
+    @app_commands.describe(
+        question="Poll question",
+        option1="First option",
+        option2="Second option",
+        option3="Optional third option",
+        option4="Optional fourth option",
+    )
+    async def poll(
+        self,
+        interaction: discord.Interaction,
+        question: str,
+        option1: str,
+        option2: str,
+        option3: str | None = None,
+        option4: str | None = None,
+    ) -> None:
+        options = [opt for opt in (option1, option2, option3, option4) if opt]
+        view = PollView(question, options, interaction.user)
+        embed = _build_poll_embed(question, options, view.votes, interaction.user)
+        await interaction.response.send_message(embed=embed, view=view)
+
+    @commands.command(name="userinfo", aliases=["ui"])
+    async def prefix_userinfo(self, ctx: commands.Context, user: discord.Member | None = None) -> None:
+        target = user or ctx.author
+        color = target.color if isinstance(target, discord.Member) and target.color.value != 0 else discord.Color.blurple()
+        embed = make_embed(f"🔍 User Info: {target.name}", f"Details about {target.mention}", color)
+        embed.set_thumbnail(url=target.display_avatar.url)
+        embed.add_field(
+            name="🧾  Basic Info",
+            value=pad_lines(
+                f"**ID:** `{target.id}`",
+                f"**Username:** `{target.name}`",
+                f"**Display Name:** {target.display_name}",
+                f"**Bot:** {'Yes' if target.bot else 'No'}",
+            ),
+            inline=False,
+        )
+        created_rel = discord.utils.format_dt(target.created_at, style="R")
+        created_full = discord.utils.format_dt(target.created_at, style="f")
+        ts_lines = []
+        if isinstance(target, discord.Member) and target.joined_at:
+            ts_lines.append(f"**Joined:** {discord.utils.format_dt(target.joined_at, style='R')}  •  {discord.utils.format_dt(target.joined_at, style='f')}")
+        ts_lines.append(f"**Created:** {created_rel}  •  {created_full}")
+        embed.add_field(name="📅  Timestamps", value=pad_lines(*ts_lines), inline=False)
+        if isinstance(target, discord.Member):
+            boosting = f"Since {discord.utils.format_dt(target.premium_since, style='R')}" if target.premium_since else "No"
+            embed.add_field(name="⚡ Boosting", value=boosting, inline=False)
+            roles = [r.mention for r in target.roles if not r.is_default()]
+            role_text = " ".join(roles[:20]) + (f" (+{len(roles) - 20} more)" if len(roles) > 20 else "") if roles else "None"
+            embed.add_field(name=f"🎭 Roles [{len(roles)}]", value=role_text[:1024], inline=False)
+            embed.add_field(name="🏆 Top Role", value=target.top_role.mention if not target.top_role.is_default() else "None", inline=False)
+        embed.set_footer(text=f"Requested by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        await ctx.reply(embed=embed, mention_author=False)
+
+    @commands.command(name="serverinfo", aliases=["si"])
+    @commands.guild_only()
+    async def prefix_serverinfo(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        if not guild:
+            return
+        desc = guild.description or f"🌙 Welcome to **{guild.name}**, a place where friendships flourish and creativity finds a home. ✨"
+        embed = make_embed("📊 Server Information", desc, discord.Color.teal())
+        icon_url = guild.icon.url if guild.icon else None
+        embed.set_author(name=guild.name, icon_url=icon_url)
+        if icon_url:
+            embed.set_thumbnail(url=icon_url)
+        embed.add_field(
+            name="📜  General Info",
+            value=pad_lines(
+                f"**Name:** {guild.name}",
+                f"**Server ID:** `{guild.id}`",
+                f"**Owner:** <@{guild.owner_id}>",
+                f"**Created:** {discord.utils.format_dt(guild.created_at, style='R')}  •  {discord.utils.format_dt(guild.created_at, style='f')}",
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="👥  Members & Roles",
+            value=pad_lines(
+                f"**Members:** `{guild.member_count or 'Unknown'}`   •   **Roles:** `{len(guild.roles)}`",
+                f"**Verification:** `{guild.verification_level.name}`",
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="💎  Boost Status",
+            value=pad_lines(
+                f"**Level:** `{guild.premium_tier}`   •   **Boosts:** `{guild.premium_subscription_count}`",
+                f"**AFK Timeout:** `{guild.afk_timeout} sec`",
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="📁  Channels",
+            value=pad_lines(
+                f"**Text:** `{len(guild.text_channels)}`   •   **Voice:** `{len(guild.voice_channels)}`   •   **Categories:** `{len(guild.categories)}`",
+            ),
+            inline=False,
+        )
+        embed.set_footer(text=f"Requested by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        await ctx.reply(embed=embed, mention_author=False)
+
+    @commands.command(name="poll")
+    async def prefix_poll(self, ctx: commands.Context, *, raw: str) -> None:
+        parts = [p.strip() for p in raw.split("|") if p.strip()]
+        if len(parts) < 3:
+            await ctx.reply(f"Format: `{ctx.prefix}poll Question | Option 1 | Option 2 [| Option 3 | Option 4]`", delete_after=10)
+            return
+        question, options = parts[0], parts[1:5]
+        view = PollView(question, options, ctx.author)
+        embed = _build_poll_embed(question, options, view.votes, ctx.author)
+        await ctx.reply(embed=embed, view=view, mention_author=False)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(Utility(bot))

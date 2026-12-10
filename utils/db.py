@@ -1,0 +1,590 @@
+"""Async SQLite database wrapper for guild settings and warnings."""
+
+import os
+from pathlib import Path
+import aiosqlite
+
+DB_PATH = Path(os.getenv("BOT_DB_PATH") or (Path(__file__).resolve().parent.parent / "data" / "bot.db"))
+
+
+async def init_db() -> None:
+    """Create database directory and tables if they do not exist."""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS guild_settings (
+                guild_id INTEGER PRIMARY KEY,
+                mod_log_channel_id INTEGER,
+                welcome_channel_id INTEGER,
+                mod_role_id INTEGER,
+                chat_channel_id INTEGER,
+                chat_enabled INTEGER NOT NULL DEFAULT 1,
+                quarantine_role_id INTEGER,
+                command_prefix TEXT NOT NULL DEFAULT '!',
+                automod_enabled INTEGER NOT NULL DEFAULT 1,
+                automod_invite_filter INTEGER NOT NULL DEFAULT 1,
+                automod_spam_filter INTEGER NOT NULL DEFAULT 1,
+                automod_cross_spam_filter INTEGER NOT NULL DEFAULT 1,
+                automod_antinuke_enabled INTEGER NOT NULL DEFAULT 1,
+                automod_spam_limit INTEGER NOT NULL DEFAULT 6,
+                automod_spam_window INTEGER NOT NULL DEFAULT 2,
+                automod_cross_spam_accounts INTEGER NOT NULL DEFAULT 2,
+                automod_cross_spam_window INTEGER NOT NULL DEFAULT 15,
+                automod_dm_alerts INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+        # Migrate existing databases
+        for col_sql in (
+            "ALTER TABLE guild_settings ADD COLUMN mod_role_id INTEGER",
+            "ALTER TABLE guild_settings ADD COLUMN chat_channel_id INTEGER",
+            "ALTER TABLE guild_settings ADD COLUMN chat_enabled INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE guild_settings ADD COLUMN quarantine_role_id INTEGER",
+            "ALTER TABLE guild_settings ADD COLUMN command_prefix TEXT NOT NULL DEFAULT '!'",
+            "ALTER TABLE guild_settings ADD COLUMN automod_invite_filter INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE guild_settings ADD COLUMN automod_spam_filter INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE guild_settings ADD COLUMN automod_cross_spam_filter INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE guild_settings ADD COLUMN automod_antinuke_enabled INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE guild_settings ADD COLUMN automod_spam_limit INTEGER NOT NULL DEFAULT 6",
+            "ALTER TABLE guild_settings ADD COLUMN automod_spam_window INTEGER NOT NULL DEFAULT 2",
+            "ALTER TABLE guild_settings ADD COLUMN automod_cross_spam_accounts INTEGER NOT NULL DEFAULT 2",
+            "ALTER TABLE guild_settings ADD COLUMN automod_cross_spam_window INTEGER NOT NULL DEFAULT 15",
+            "ALTER TABLE guild_settings ADD COLUMN automod_dm_alerts INTEGER NOT NULL DEFAULT 1",
+        ):
+            try:
+                await db.execute(col_sql)
+            except aiosqlite.OperationalError:
+                pass
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS harmful_roles (
+                guild_id INTEGER NOT NULL,
+                role_id INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, role_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS harmful_whitelist (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quarantined_users (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                saved_roles TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS afk_users (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                since_ts REAL NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS afk_mentions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                target_user_id INTEGER NOT NULL,
+                author_id INTEGER NOT NULL,
+                jump_url TEXT NOT NULL,
+                preview TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS warnings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                moderator_id INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lockall_snapshots (
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                prev_send_messages INTEGER,
+                PRIMARY KEY (guild_id, channel_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS giveaways (
+                message_id INTEGER PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                host_id INTEGER NOT NULL,
+                prize TEXT NOT NULL,
+                winners_count INTEGER NOT NULL DEFAULT 1,
+                ends_at REAL NOT NULL,
+                ended INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS giveaway_entries (
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (message_id, user_id)
+            )
+            """
+        )
+        await db.commit()
+
+
+async def get_guild_settings(guild_id: int) -> dict:
+    """Fetch settings for a guild, creating defaults if missing."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute(
+            "INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)",
+            (guild_id,),
+        )
+        await db.commit()
+        async with db.execute(
+            "SELECT * FROM guild_settings WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row)
+
+
+async def update_guild_setting(guild_id: int, column: str, value: int | str | None) -> None:
+    """Update a single whitelisted setting column for a guild."""
+    allowed = {
+        "mod_log_channel_id",
+        "welcome_channel_id",
+        "mod_role_id",
+        "chat_channel_id",
+        "chat_enabled",
+        "quarantine_role_id",
+        "command_prefix",
+        "automod_enabled",
+        "automod_invite_filter",
+        "automod_spam_filter",
+        "automod_cross_spam_filter",
+        "automod_antinuke_enabled",
+        "automod_spam_limit",
+        "automod_spam_window",
+        "automod_cross_spam_accounts",
+        "automod_cross_spam_window",
+        "automod_dm_alerts",
+    }
+    if column not in allowed:
+        raise ValueError(f"Invalid setting column: {column}")
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)",
+            (guild_id,),
+        )
+        await db.execute(
+            f"UPDATE guild_settings SET {column} = ? WHERE guild_id = ?",
+            (value, guild_id),
+        )
+        await db.commit()
+
+
+async def add_warning(guild_id: int, user_id: int, moderator_id: int, reason: str) -> int:
+    """Record a warning and return the total warning count for that user."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO warnings (guild_id, user_id, moderator_id, reason) VALUES (?, ?, ?, ?)",
+            (guild_id, user_id, moderator_id, reason),
+        )
+        await db.commit()
+        async with db.execute(
+            "SELECT COUNT(*) FROM warnings WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ) as cursor:
+            (count,) = await cursor.fetchone()
+            return count
+
+
+async def get_warnings(guild_id: int, user_id: int) -> list[dict]:
+    """Return all warnings for a user in a guild, newest first."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT id, moderator_id, reason, created_at
+            FROM warnings
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY id DESC
+            LIMIT 15
+            """,
+            (guild_id, user_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+
+async def has_lockall_snapshot(guild_id: int) -> bool:
+    """Return True if an active /lockall snapshot exists for this guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT 1 FROM lockall_snapshots WHERE guild_id = ? LIMIT 1",
+            (guild_id,),
+        ) as cursor:
+            return (await cursor.fetchone()) is not None
+
+
+async def save_lockall_snapshot(guild_id: int, entries: list[tuple[int, int | None]]) -> None:
+    """Persist (channel_id, prev_send_messages) pairs locked by /lockall."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executemany(
+            "INSERT OR REPLACE INTO lockall_snapshots (guild_id, channel_id, prev_send_messages) VALUES (?, ?, ?)",
+            [(guild_id, ch_id, prev) for ch_id, prev in entries],
+        )
+        await db.commit()
+
+
+async def pop_lockall_snapshot(guild_id: int) -> list[tuple[int, int | None]]:
+    """Fetch and clear all saved /lockall channel states for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT channel_id, prev_send_messages FROM lockall_snapshots WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        await db.execute("DELETE FROM lockall_snapshots WHERE guild_id = ?", (guild_id,))
+        await db.commit()
+        return [(r[0], r[1]) for r in rows]
+
+
+async def create_giveaway(
+    message_id: int,
+    guild_id: int,
+    channel_id: int,
+    host_id: int,
+    prize: str,
+    winners_count: int,
+    ends_at: float,
+) -> None:
+    """Persist a newly created giveaway."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO giveaways (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at, ended)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at),
+        )
+        await db.commit()
+
+
+async def toggle_giveaway_entry(message_id: int, user_id: int) -> tuple[bool, int]:
+    """Toggle a user's entry in a giveaway and return (entered, total_entries)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT 1 FROM giveaway_entries WHERE message_id = ? AND user_id = ?",
+            (message_id, user_id),
+        ) as cursor:
+            exists = (await cursor.fetchone()) is not None
+
+        if exists:
+            await db.execute(
+                "DELETE FROM giveaway_entries WHERE message_id = ? AND user_id = ?",
+                (message_id, user_id),
+            )
+            entered = False
+        else:
+            await db.execute(
+                "INSERT INTO giveaway_entries (message_id, user_id) VALUES (?, ?)",
+                (message_id, user_id),
+            )
+            entered = True
+
+        await db.commit()
+        async with db.execute(
+            "SELECT COUNT(*) FROM giveaway_entries WHERE message_id = ?",
+            (message_id,),
+        ) as cursor:
+            (count,) = await cursor.fetchone()
+        return entered, count
+
+
+async def add_giveaway_entry(message_id: int, user_id: int) -> tuple[bool, int]:
+    """Add a user's entry if not already enrolled. Returns (newly_added, total_entries)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT 1 FROM giveaway_entries WHERE message_id = ? AND user_id = ?",
+            (message_id, user_id),
+        ) as cursor:
+            exists = (await cursor.fetchone()) is not None
+
+        if not exists:
+            await db.execute(
+                "INSERT INTO giveaway_entries (message_id, user_id) VALUES (?, ?)",
+                (message_id, user_id),
+            )
+            await db.commit()
+
+        async with db.execute(
+            "SELECT COUNT(*) FROM giveaway_entries WHERE message_id = ?",
+            (message_id,),
+        ) as cursor:
+            (count,) = await cursor.fetchone()
+        return (not exists), count
+
+
+async def remove_giveaway_entry(message_id: int, user_id: int) -> tuple[bool, int]:
+    """Remove a user's entry if enrolled. Returns (removed, total_entries)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT 1 FROM giveaway_entries WHERE message_id = ? AND user_id = ?",
+            (message_id, user_id),
+        ) as cursor:
+            exists = (await cursor.fetchone()) is not None
+
+        if exists:
+            await db.execute(
+                "DELETE FROM giveaway_entries WHERE message_id = ? AND user_id = ?",
+                (message_id, user_id),
+            )
+            await db.commit()
+
+        async with db.execute(
+            "SELECT COUNT(*) FROM giveaway_entries WHERE message_id = ?",
+            (message_id,),
+        ) as cursor:
+            (count,) = await cursor.fetchone()
+        return exists, count
+
+
+async def get_giveaway(message_id: int) -> dict | None:
+    """Fetch a giveaway record by message ID."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM giveaways WHERE message_id = ?", (message_id,)) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def get_giveaway_entries(message_id: int) -> list[int]:
+    """Return all user IDs entered in a giveaway."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT user_id FROM giveaway_entries WHERE message_id = ?",
+            (message_id,),
+        ) as cursor:
+            return [r[0] for r in await cursor.fetchall()]
+
+
+async def mark_giveaway_ended(message_id: int) -> None:
+    """Mark a giveaway as ended."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE giveaways SET ended = 1 WHERE message_id = ?", (message_id,))
+        await db.commit()
+
+
+async def get_active_giveaways() -> list[dict]:
+    """Return all giveaways that have not ended yet."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM giveaways WHERE ended = 0") as cursor:
+            return [dict(r) for r in await cursor.fetchall()]
+
+
+async def add_harmful_role(guild_id: int, role_id: int) -> None:
+    """Mark a role as harmful for Wick-style quarantine protection."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO harmful_roles (guild_id, role_id) VALUES (?, ?)",
+            (guild_id, role_id),
+        )
+        await db.commit()
+
+
+async def remove_harmful_role(guild_id: int, role_id: int) -> bool:
+    """Remove a role from the harmful roles list."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "DELETE FROM harmful_roles WHERE guild_id = ? AND role_id = ?",
+            (guild_id, role_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def get_harmful_roles(guild_id: int) -> list[int]:
+    """Return all harmful role IDs configured for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT role_id FROM harmful_roles WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            return [r[0] for r in await cursor.fetchall()]
+
+
+async def add_harmful_whitelist(guild_id: int, user_id: int) -> None:
+    """Whitelist a user to assign harmful roles without triggering auto-quarantine."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO harmful_whitelist (guild_id, user_id) VALUES (?, ?)",
+            (guild_id, user_id),
+        )
+        await db.commit()
+
+
+async def remove_harmful_whitelist(guild_id: int, user_id: int) -> bool:
+    """Remove a user from the harmful-role whitelist."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "DELETE FROM harmful_whitelist WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def get_harmful_whitelist(guild_id: int) -> list[int]:
+    """Return all whitelisted user IDs for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT user_id FROM harmful_whitelist WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            return [r[0] for r in await cursor.fetchall()]
+
+
+async def save_quarantine(guild_id: int, user_id: int, role_ids: list[int], reason: str) -> None:
+    """Save a quarantined user's previous roles (preserves original roles if already quarantined)."""
+    import json
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO quarantined_users (guild_id, user_id, saved_roles, reason)
+            VALUES (?, ?, ?, ?)
+            """,
+            (guild_id, user_id, json.dumps(role_ids), reason),
+        )
+        await db.commit()
+
+
+async def pop_quarantine(guild_id: int, user_id: int) -> list[int] | None:
+    """Fetch and clear saved roles for a quarantined user."""
+    import json
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT saved_roles FROM quarantined_users WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row:
+            return None
+        await db.execute(
+            "DELETE FROM quarantined_users WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        await db.commit()
+        return json.loads(row[0])
+
+
+async def get_quarantined_user_ids(guild_id: int) -> list[int]:
+    """Return all user IDs currently stored in quarantined_users for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT user_id FROM quarantined_users WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [row[0] for row in rows]
+
+
+async def set_afk(guild_id: int, user_id: int, reason: str, since_ts: float) -> None:
+    """Mark a user as AFK in a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO afk_users (guild_id, user_id, reason, since_ts) VALUES (?, ?, ?, ?)",
+            (guild_id, user_id, reason, since_ts),
+        )
+        await db.commit()
+
+
+async def get_afk(guild_id: int, user_id: int) -> dict | None:
+    """Return AFK record if user is currently AFK, else None."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT reason, since_ts FROM afk_users WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def add_afk_mention(
+    guild_id: int,
+    target_user_id: int,
+    author_id: int,
+    jump_url: str,
+    preview: str,
+    created_at: float,
+) -> None:
+    """Record a missed mention/reply for an AFK user."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO afk_mentions (guild_id, target_user_id, author_id, jump_url, preview, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, target_user_id, author_id, jump_url, preview, created_at),
+        )
+        await db.commit()
+
+
+async def pop_afk(guild_id: int, user_id: int) -> tuple[dict, list[dict]] | None:
+    """Clear a user's AFK status and return (afk_record, missed_mentions)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT reason, since_ts FROM afk_users WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row:
+            return None
+
+        async with db.execute(
+            """
+            SELECT author_id, jump_url, preview, created_at
+            FROM afk_mentions
+            WHERE guild_id = ? AND target_user_id = ?
+            ORDER BY id ASC
+            """,
+            (guild_id, user_id),
+        ) as cursor:
+            mentions = [dict(m) for m in await cursor.fetchall()]
+
+        await db.execute("DELETE FROM afk_users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+        await db.execute("DELETE FROM afk_mentions WHERE guild_id = ? AND target_user_id = ?", (guild_id, user_id))
+        await db.commit()
+        return dict(row), mentions

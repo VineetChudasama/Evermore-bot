@@ -1,0 +1,930 @@
+"""Community features: Giveaways (/giveaway, /reroll) and Server Role List (/roles)."""
+
+import asyncio
+from collections import deque
+import io
+from pathlib import Path
+import random
+import re
+import time
+import aiohttp
+import discord
+from discord import app_commands
+from discord.ext import commands
+from cogs.chat import generate_custom_ai
+from utils.db import (
+    add_afk_mention,
+    add_giveaway_entry,
+    create_giveaway,
+    get_active_giveaways,
+    get_afk,
+    get_giveaway,
+    get_giveaway_entries,
+    get_guild_settings,
+    mark_giveaway_ended,
+    pop_afk,
+    remove_giveaway_entry,
+    set_afk,
+    update_guild_setting,
+)
+from utils.helpers import DEFAULT_MOD_ROLE_ID, check_mod_access, check_prefix_mod_access, make_embed, pad_lines, parse_duration
+
+EMOJI_ADD_ROLE_IDS = {1451964825016996032, DEFAULT_MOD_ROLE_ID}
+CUSTOM_EMOJI_RE = re.compile(r"<(a?):([a-zA-Z0-9_]+):(\d+)>")
+GIVEAWAY_BANNER_PATH = Path(__file__).resolve().parent.parent / "assets" / "giveaway_banner.jpg"
+
+
+def _can_add_assets(member: discord.Member) -> bool:
+    return member.id == member.guild.owner_id or any(r.id in EMOJI_ADD_ROLE_IDS for r in member.roles)
+
+
+class AddEmojiView(discord.ui.View):
+    """Step-by-step confirmation prompt to add external custom emojis one by one."""
+
+    def __init__(self, emojis: list[tuple[bool, str, int]], author_id: int) -> None:
+        super().__init__(timeout=120)
+        self.emojis = emojis
+        self.author_id = author_id
+        self.index = 0
+        self.added: list[str] = []
+        self.skipped: int = 0
+        self.failed: list[str] = []
+
+    def build_prompt_embed(self, guild_name: str) -> discord.Embed:
+        anim, name, eid = self.emojis[self.index]
+        ext = "gif" if anim else "png"
+        emoji_tag = f"<{'a' if anim else ''}:{name}:{eid}>"
+        embed = make_embed(
+            f"✨ Add External Emoji ({self.index + 1}/{len(self.emojis)})",
+            f"{emoji_tag}  **`:{name}:`**\n\nAdd this emoji to **{guild_name}**?",
+            discord.Color.blurple(),
+        )
+        embed.set_thumbnail(url=f"https://cdn.discordapp.com/emojis/{eid}.{ext}")
+        if self.added:
+            embed.set_footer(text=f"Added so far: {len(self.added)}")
+        return embed
+
+    def _build_summary_embed(self, user: discord.abc.User, stopped: bool = False) -> discord.Embed:
+        lines = []
+        if self.added:
+            lines.append(f"**Added ({len(self.added)}):** {' '.join(self.added)}")
+        if self.skipped:
+            lines.append(f"**Skipped:** {self.skipped}")
+        if self.failed:
+            lines.append("**Failed:** " + ", ".join(self.failed))
+
+        title = "🛑 Emoji Import Stopped" if stopped else ("✅ Emoji Import Complete" if self.added else "Done")
+        color = discord.Color.green() if self.added else discord.Color.dark_grey()
+        embed = make_embed(title, "\n".join(lines) or "No emojis were added.", color)
+        embed.set_footer(text=f"Handled by {user.name}", icon_url=user.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        return embed
+
+    async def _advance(self, interaction: discord.Interaction, *, edit_original: bool) -> None:
+        self.index += 1
+        if self.index >= len(self.emojis):
+            for item in self.children:
+                if isinstance(item, discord.ui.Button):
+                    item.disabled = True
+            self.stop()
+            embed = self._build_summary_embed(interaction.user)
+        else:
+            assert interaction.guild is not None
+            embed = self.build_prompt_embed(interaction.guild.name)
+
+        if edit_original:
+            await interaction.edit_original_response(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="Add This", emoji="➕", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        if interaction.user.id != self.author_id and not _can_add_assets(interaction.user):
+            await interaction.response.send_message(
+                "You are ineligible to add emojis.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer()
+        anim, name, eid = self.emojis[self.index]
+        ext = "gif" if anim else "png"
+        url = f"https://cdn.discordapp.com/emojis/{eid}.{ext}"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        self.failed.append(f"`:{name}:` (download failed)")
+                    else:
+                        img_bytes = await resp.read()
+                        new_emoji = await interaction.guild.create_custom_emoji(
+                            name=name[:32],
+                            image=img_bytes,
+                            reason=f"Added by {interaction.user}",
+                        )
+                        self.added.append(str(new_emoji))
+        except discord.HTTPException as exc:
+            self.failed.append(f"`:{name}:` ({exc.text[:40]})")
+
+        await self._advance(interaction, edit_original=True)
+
+    @discord.ui.button(label="Skip", emoji="⏭️", style=discord.ButtonStyle.secondary)
+    async def skip(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id and not _can_add_assets(interaction.user):
+            await interaction.response.send_message("Only the requester can skip.", ephemeral=True)
+            return
+        self.skipped += 1
+        await self._advance(interaction, edit_original=False)
+
+    @discord.ui.button(label="Stop", emoji="✖️", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Only the requester can stop this.", ephemeral=True)
+            return
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        self.stop()
+        await interaction.response.edit_message(
+            embed=self._build_summary_embed(interaction.user, stopped=True),
+            view=self,
+        )
+
+
+class AddStickerView(discord.ui.View):
+    """Confirmation prompt to add a sticker to the server."""
+
+    def __init__(self, sticker: discord.StickerItem, author_id: int) -> None:
+        super().__init__(timeout=60)
+        self.sticker = sticker
+        self.author_id = author_id
+
+    @discord.ui.button(label="Add Sticker to Server", emoji="➕", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        if interaction.user.id != self.author_id and not _can_add_assets(interaction.user):
+            await interaction.response.send_message(
+                "You are ineligible to add stickers.",
+                ephemeral=True,
+            )
+            return
+
+        if self.sticker.format == discord.StickerFormatType.lottie:
+            await interaction.response.send_message(
+                "Lottie (`.json`) stickers cannot be uploaded by Discord bots—only PNG/APNG/GIF stickers are supported.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer()
+        ext = "gif" if self.sticker.format == discord.StickerFormatType.gif else "png"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                async with session.get(self.sticker.url) as resp:
+                    if resp.status != 200:
+                        await interaction.followup.send("Failed to download sticker image.", ephemeral=True)
+                        return
+                    img_bytes = await resp.read()
+
+            created = await interaction.guild.create_sticker(
+                name=self.sticker.name[:30],
+                description=f"Added by {interaction.user.name}",
+                emoji="✨",
+                file=discord.File(io.BytesIO(img_bytes), filename=f"sticker.{ext}"),
+                reason=f"Added by {interaction.user}",
+            )
+            for item in self.children:
+                if isinstance(item, discord.ui.Button):
+                    item.disabled = True
+            self.stop()
+
+            embed = make_embed(
+                "✅ Sticker Added",
+                f"Added sticker **`{created.name}`** to **{interaction.guild.name}**!",
+                discord.Color.green(),
+            )
+            embed.set_thumbnail(url=created.url)
+            embed.set_footer(text=f"Added by {interaction.user.name}", icon_url=interaction.user.display_avatar.url)
+            embed.timestamp = discord.utils.utcnow()
+            await interaction.edit_original_response(embed=embed, view=self)
+        except discord.HTTPException as exc:
+            await interaction.followup.send(f"Could not add sticker: `{exc.text}`", ephemeral=True)
+
+    @discord.ui.button(label="Cancel", emoji="✖️", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Only the requester can cancel this.", ephemeral=True)
+            return
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        self.stop()
+        await interaction.response.edit_message(
+            embed=make_embed("Cancelled", "No sticker was added.", discord.Color.dark_grey()),
+            view=self,
+        )
+
+
+class GiveawayView(discord.ui.View):
+    """Persistent giveaway entry, leave, and participants buttons."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    async def _update_entries_field(self, message: discord.Message, total: int) -> None:
+        if not message.embeds:
+            return
+        embed = message.embeds[0]
+        for i, field in enumerate(embed.fields):
+            if field.name == "🎟️ Entries":
+                embed.set_field_at(i, name="🎟️ Entries", value=f"**{total}**", inline=False)
+                break
+        try:
+            await message.edit(embed=embed, view=self)
+        except discord.HTTPException:
+            pass
+
+    @discord.ui.button(label="Enter Giveaway", emoji="🎉", style=discord.ButtonStyle.primary, custom_id="evermore_giveaway_enter")
+    async def enter_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.message:
+            return
+        await interaction.response.defer(ephemeral=True)
+        record = await get_giveaway(interaction.message.id)
+        if not record or record.get("ended"):
+            await interaction.followup.send("This giveaway has already ended!", ephemeral=True)
+            return
+
+        newly_added, total = await add_giveaway_entry(interaction.message.id, interaction.user.id)
+        if not newly_added:
+            await interaction.followup.send(
+                "✅ You have **already enrolled** in this giveaway! Click **🚪 Leave Giveaway** if you want to withdraw.",
+                ephemeral=True,
+            )
+            return
+
+        await self._update_entries_field(interaction.message, total)
+        await interaction.followup.send("🎉 You entered the giveaway! Good luck!", ephemeral=True)
+
+    @discord.ui.button(label="Leave Giveaway", emoji="🚪", style=discord.ButtonStyle.danger, custom_id="evermore_giveaway_leave")
+    async def leave_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.message:
+            return
+        await interaction.response.defer(ephemeral=True)
+        record = await get_giveaway(interaction.message.id)
+        if not record or record.get("ended"):
+            await interaction.followup.send("This giveaway has already ended!", ephemeral=True)
+            return
+
+        removed, total = await remove_giveaway_entry(interaction.message.id, interaction.user.id)
+        if not removed:
+            await interaction.followup.send("You are not currently entered in this giveaway.", ephemeral=True)
+            return
+
+        await self._update_entries_field(interaction.message, total)
+        await interaction.followup.send("🚪 You have left the giveaway.", ephemeral=True)
+
+    @discord.ui.button(label="Members", emoji="👥", style=discord.ButtonStyle.secondary, custom_id="evermore_giveaway_members")
+    async def members_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.message:
+            return
+        await interaction.response.defer(ephemeral=True)
+        entries = await get_giveaway_entries(interaction.message.id)
+        if not entries:
+            await interaction.followup.send("No one has entered this giveaway yet.", ephemeral=True)
+            return
+
+        shown = entries[:40]
+        lines = [f"`{idx}.` <@{uid}>" for idx, uid in enumerate(shown, start=1)]
+        if len(entries) > 40:
+            lines.append(f"\n*...and **{len(entries) - 40}** more participants*")
+
+        embed = make_embed(
+            f"👥 Giveaway Participants ({len(entries)})",
+            "\n".join(lines),
+            discord.Color.magenta(),
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+class MemberListPaginator(discord.ui.View):
+    """Reusable paginated list for /rolemembers and /bots."""
+
+    def __init__(
+        self,
+        title: str,
+        lines: list[str],
+        color: discord.Color,
+        thumbnail_url: str | None,
+        author_id: int,
+        hint: str,
+        page_size: int = 20,
+    ) -> None:
+        super().__init__(timeout=120)
+        self.title = title
+        self.lines = lines
+        self.color = color
+        self.thumbnail_url = thumbnail_url
+        self.author_id = author_id
+        self.hint = hint
+        self.page_size = page_size
+        self.page = 0
+        self.total_pages = max(1, (len(lines) + page_size - 1) // page_size)
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        if self.total_pages <= 1:
+            self.clear_items()
+            return
+        self.prev_btn.disabled = self.page == 0
+        self.next_btn.disabled = self.page >= self.total_pages - 1
+
+    def build_embed(self) -> discord.Embed:
+        if not self.lines:
+            return make_embed(self.title, "None found.", discord.Color.dark_grey())
+        start = self.page * self.page_size
+        chunk = self.lines[start : start + self.page_size]
+        embed = make_embed(self.title, "\n".join(chunk), self.color)
+        if self.thumbnail_url:
+            embed.set_thumbnail(url=self.thumbnail_url)
+        embed.set_footer(text=f"Page {self.page + 1} / {self.total_pages}  •  Total: {len(self.lines)}")
+        return embed
+
+    @discord.ui.button(label="Prev", emoji="◀️", style=discord.ButtonStyle.secondary)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(f"Run `{self.hint}` to browse on your own!", ephemeral=True)
+            return
+        self.page = max(0, self.page - 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(f"Run `{self.hint}` to browse on your own!", ephemeral=True)
+            return
+        self.page = min(self.total_pages - 1, self.page + 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+
+class RolesPaginator(discord.ui.View):
+    """Paginated server roles list."""
+
+    def __init__(self, guild: discord.Guild, author_id: int, page_size: int = 15) -> None:
+        super().__init__(timeout=120)
+        self.guild = guild
+        self.author_id = author_id
+        self.roles = [r for r in reversed(guild.roles) if not r.is_default()]
+        self.page_size = page_size
+        self.page = 0
+        self.total_pages = max(1, (len(self.roles) + page_size - 1) // page_size)
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.prev_btn.disabled = self.page == 0
+        self.next_btn.disabled = self.page >= self.total_pages - 1
+
+    def build_embed(self) -> discord.Embed:
+        if not self.roles:
+            return make_embed(f"🎭 Roles — {self.guild.name}", "This server has no custom roles.", discord.Color.dark_grey())
+
+        start = self.page * self.page_size
+        chunk = self.roles[start : start + self.page_size]
+        lines = [
+            f"`{start + idx + 1:>2}.` {role.mention} — **{len(role.members)}** {'member' if len(role.members) == 1 else 'members'}"
+            for idx, role in enumerate(chunk)
+        ]
+        embed = make_embed(
+            f"🎭 Server Roles — {self.guild.name} ({len(self.roles)})",
+            "\n".join(lines),
+            discord.Color.teal(),
+        )
+        if self.guild.icon:
+            embed.set_thumbnail(url=self.guild.icon.url)
+        embed.set_footer(text=f"Page {self.page + 1} / {self.total_pages}")
+        return embed
+
+    @discord.ui.button(label="Prev", emoji="◀️", style=discord.ButtonStyle.secondary)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Run `/roles` to browse on your own!", ephemeral=True)
+            return
+        self.page = max(0, self.page - 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Run `/roles` to browse on your own!", ephemeral=True)
+            return
+        self.page = min(self.total_pages - 1, self.page + 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+
+WELCOME_FALLBACKS = [
+    "A wild {mention} just spawned in **{server}**—everyone act normal! ✨",
+    "Look who finally made it! Welcome to **{server}**, {mention} 🌟",
+    "Roll out the red carpet—{mention} has arrived in **{server}**! 🎉",
+    "The stars aligned and brought {mention} to **{server}**. Make yourself at home! 🌙",
+    "Swagat hai {mention}! **{server}** just got a whole lot cooler 🔥",
+    "Fresh energy alert: {mention} just landed in **{server}**! 🚀",
+    "Hey {mention}, glad you dropped by **{server}**—grab a seat and vibe with us! 🎧",
+    "Plot twist: {mention} just joined **{server}** and raised the server's IQ by 10 points ✨",
+    "Arre {mention} aa gaya! Welcome to **{server}**, let the fun begin 🥳",
+    "Door's open, vibes are high—welcome to **{server}**, {mention}! 💫",
+    "New challenger approaches: {mention} has entered **{server}**! ⚔️",
+    "Someone check the guest list—oh wait, {mention} is VIP! Welcome to **{server}** 👑",
+]
+
+
+class Community(commands.Cog):
+    """Giveaways, server role directory, welcome greetings, and emoji/sticker tools."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self._tasks: dict[int, asyncio.Task] = {}
+        self._recent_welcomes: deque[int] = deque(maxlen=6)
+
+    async def cog_load(self) -> None:
+        for record in await get_active_giveaways():
+            self._schedule_giveaway(record)
+
+    def _schedule_giveaway(self, record: dict) -> None:
+        msg_id = record["message_id"]
+        delay = max(0.0, record["ends_at"] - time.time())
+
+        async def _runner() -> None:
+            await asyncio.sleep(delay)
+            await self._finish_giveaway(msg_id)
+
+        self._tasks[msg_id] = asyncio.create_task(_runner())
+
+    async def _finish_giveaway(self, message_id: int) -> None:
+        record = await get_giveaway(message_id)
+        if not record or record.get("ended"):
+            return
+        await mark_giveaway_ended(message_id)
+
+        channel = self.bot.get_channel(record["channel_id"])
+        if not isinstance(channel, discord.TextChannel):
+            return
+
+        entries = await get_giveaway_entries(message_id)
+        winners_count = min(record["winners_count"], len(entries))
+        winners = random.sample(entries, winners_count) if winners_count > 0 else []
+        winner_text = ", ".join(f"<@{uid}>" for uid in winners) if winners else "No valid entries."
+
+        try:
+            msg = await channel.fetch_message(message_id)
+            embed = make_embed(
+                "<a:Delhi_Gift:1580113346500362292>  Giveaway Ended",
+                pad_lines(
+                    f"# <a:Delhi_Gift:1580113346500362292>  {record['prize']}",
+                    f"**🏆 Winners:** {winner_text}",
+                    "──────────────────",
+                ),
+                discord.Color.dark_grey(),
+            )
+            embed.add_field(
+                name="📋  Summary",
+                value=pad_lines(
+                    f"<:bluecrown:1580113392826458153>  **Host:** <@{record['host_id']}>",
+                    f"🎟️  **Total Entries:** **{len(entries)}**",
+                    "<a:IND_Pin:1580113410605977620>  **Status:** 🔒 **Ended**",
+                ),
+                inline=False,
+            )
+            disabled_view = GiveawayView()
+            for item in disabled_view.children:
+                if isinstance(item, discord.ui.Button):
+                    item.disabled = True
+            await msg.edit(embed=embed, view=disabled_view)
+        except discord.HTTPException:
+            pass
+
+        if winners:
+            await channel.send(f"🎉 Congratulations {winner_text}! You won **{record['prize']}**!")
+        else:
+            await channel.send(f"<a:Delhi_Gift:1580113346500362292> Giveaway for **{record['prize']}** ended with no entries.")
+
+    @app_commands.command(name="giveaway", description="Start an interactive giveaway (e.g. 10m, 2h, 1d).")
+    @app_commands.describe(
+        duration="Format: m=minutes, h=hours, d=days, mon=months, y=years (e.g. 10m, 2h, 1d)",
+        winners="Number of winners (1-10)",
+        prize="What you are giving away",
+    )
+    @app_commands.guild_only()
+    async def giveaway(
+        self,
+        interaction: discord.Interaction,
+        duration: str,
+        winners: app_commands.Range[int, 1, 10],
+        prize: str,
+    ) -> None:
+        if not await check_mod_access(interaction):
+            return
+        if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+            return
+
+        parsed = parse_duration(duration)
+        if not parsed:
+            await interaction.response.send_message(
+                "Invalid duration. Use `m`, `h`, `d`, `mon`, or `y` — e.g. `10m`, `2h`, `1d`.",
+                ephemeral=True,
+            )
+            return
+
+        delta, label = parsed
+        end_dt = discord.utils.utcnow() + delta
+        ends_ts = end_dt.timestamp()
+
+        embed = make_embed(
+            "<a:Delhi_Gift:1580113346500362292>  EVERMORE GIVEAWAY",
+            pad_lines(
+                f"# <a:Delhi_Gift:1580113346500362292>  {prize}",
+                "<a:GF_Stars:1580113374908391426>  Click **🎉 Enter Giveaway** below to join!",
+                "──────────────────",
+            ),
+            discord.Color.magenta(),
+        )
+        if interaction.guild.icon:
+            embed.set_thumbnail(url=interaction.guild.icon.url)
+        embed.add_field(
+            name="📋  Giveaway Details",
+            value=pad_lines(
+                f"🏆  **Winners:** **{winners}**",
+                f"⏱️  **Ends:** {discord.utils.format_dt(end_dt, style='R')} ({label})",
+                f"<:bluecrown:1580113392826458153>  **Hosted By:** {interaction.user.mention}",
+                "<a:IND_Pin:1580113410605977620>  **Status:** 🟢 **Open**\n\u200b",
+            ),
+            inline=False,
+        )
+        embed.add_field(name="🎟️ Entries", value="**0**", inline=False)
+        embed.set_footer(text=f"Hosted by {interaction.user.name}", icon_url=interaction.user.display_avatar.url)
+        embed.timestamp = end_dt
+
+        await interaction.response.send_message(embed=embed, view=GiveawayView())
+        msg = await interaction.original_response()
+        await create_giveaway(
+            msg.id,
+            interaction.guild.id,
+            interaction.channel.id,
+            interaction.user.id,
+            prize,
+            winners,
+            ends_ts,
+        )
+        self._schedule_giveaway(
+            {
+                "message_id": msg.id,
+                "channel_id": interaction.channel.id,
+                "ends_at": ends_ts,
+            }
+        )
+
+    @app_commands.command(name="reroll", description="Pick a new winner for an ended giveaway by message ID.")
+    @app_commands.describe(message_id="The message ID of the giveaway")
+    @app_commands.guild_only()
+    async def reroll(self, interaction: discord.Interaction, message_id: str) -> None:
+        if not await check_mod_access(interaction):
+            return
+        try:
+            mid = int(message_id)
+        except ValueError:
+            await interaction.response.send_message("Please provide a valid numeric message ID.", ephemeral=True)
+            return
+
+        record = await get_giveaway(mid)
+        if not record:
+            await interaction.response.send_message("Giveaway not found.", ephemeral=True)
+            return
+        entries = await get_giveaway_entries(mid)
+        if not entries:
+            await interaction.response.send_message("No entries found for that giveaway.", ephemeral=True)
+            return
+
+        winner_id = random.choice(entries)
+        await interaction.response.send_message(f"🎉 New winner for **{record['prize']}**: <@{winner_id}>!")
+
+    @app_commands.command(name="roles", description="View a paginated list of all roles in this server.")
+    @app_commands.guild_only()
+    async def roles_list(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        view = RolesPaginator(interaction.guild, interaction.user.id)
+        await interaction.response.send_message(embed=view.build_embed(), view=view)
+
+    @commands.command(name="roles", aliases=["rolelist"])
+    @commands.guild_only()
+    async def prefix_roles(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        view = RolesPaginator(ctx.guild, ctx.author.id)
+        await ctx.reply(embed=view.build_embed(), view=view, mention_author=False)
+
+    def _build_rolemembers_view(self, guild: discord.Guild, role: discord.Role, author_id: int) -> MemberListPaginator:
+        members = sorted(role.members, key=lambda m: m.display_name.lower())
+        lines = [
+            f"<a:arrow_nc:1457455994438287505> {m.mention} (`{m.name}`)"
+            for m in members
+        ]
+        color = role.color if role.color.value != 0 else discord.Color.teal()
+        thumb = guild.icon.url if guild.icon else None
+        return MemberListPaginator(
+            f"👥 Members with @{role.name} ({len(members)})",
+            lines,
+            color,
+            thumb,
+            author_id,
+            "/rolemembers",
+        )
+
+    @app_commands.command(name="rolemembers", description="List all members who have a specific role.")
+    @app_commands.describe(role="The role whose members you want to list")
+    @app_commands.guild_only()
+    async def rolemembers(self, interaction: discord.Interaction, role: discord.Role) -> None:
+        if not interaction.guild:
+            return
+        view = self._build_rolemembers_view(interaction.guild, role, interaction.user.id)
+        await interaction.response.send_message(embed=view.build_embed(), view=view)
+
+    @commands.command(name="rolemembers", aliases=["rm", "inrole"])
+    @commands.guild_only()
+    async def prefix_rolemembers(self, ctx: commands.Context, *, role: discord.Role) -> None:
+        if not ctx.guild:
+            return
+        view = self._build_rolemembers_view(ctx.guild, role, ctx.author.id)
+        await ctx.reply(embed=view.build_embed(), view=view, mention_author=False)
+
+    def _build_bots_view(self, guild: discord.Guild, author_id: int) -> MemberListPaginator:
+        bots = sorted((m for m in guild.members if m.bot), key=lambda m: m.display_name.lower())
+        lines = [
+            f"<a:arrow_nc:1457455994438287505> {b.mention} (`{b.id}`)"
+            for b in bots
+        ]
+        thumb = guild.icon.url if guild.icon else None
+        return MemberListPaginator(
+            f"🤖 Bots in {guild.name} ({len(bots)})",
+            lines,
+            discord.Color.blurple(),
+            thumb,
+            author_id,
+            "/bots",
+        )
+
+    @app_commands.command(name="bots", description="List all bots present in this server.")
+    @app_commands.guild_only()
+    async def bots_list(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        view = self._build_bots_view(interaction.guild, interaction.user.id)
+        await interaction.response.send_message(embed=view.build_embed(), view=view)
+
+    @commands.command(name="bots", aliases=["botlist"])
+    @commands.guild_only()
+    async def prefix_bots(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        view = self._build_bots_view(ctx.guild, ctx.author.id)
+        await ctx.reply(embed=view.build_embed(), view=view, mention_author=False)
+
+    @app_commands.command(name="afk", description="Set your AFK status and message when tagged or replied to.")
+    @app_commands.describe(reason="Optional AFK message shown when someone pings you")
+    @app_commands.guild_only()
+    async def afk(self, interaction: discord.Interaction, reason: str = "AFK") -> None:
+        if not interaction.guild:
+            return
+        clean_reason = reason.strip()[:200] or "AFK"
+        await set_afk(interaction.guild.id, interaction.user.id, clean_reason, time.time())
+        embed = make_embed(
+            "💤 You are now AFK",
+            f"**Message:** {clean_reason}\nAnyone who tags or replies to you will see this.",
+            discord.Color.blurple(),
+        )
+        embed.set_thumbnail(url=interaction.user.display_avatar.url)
+        await interaction.response.send_message(embed=embed)
+
+    @commands.command(name="afk")
+    @commands.guild_only()
+    async def prefix_afk(self, ctx: commands.Context, *, reason: str = "AFK") -> None:
+        if not ctx.guild:
+            return
+        clean_reason = reason.strip()[:200] or "AFK"
+        await set_afk(ctx.guild.id, ctx.author.id, clean_reason, time.time())
+        embed = make_embed(
+            "💤 You are now AFK",
+            f"**Message:** {clean_reason}\nAnyone who tags or replies to you will see this.",
+            discord.Color.blurple(),
+        )
+        embed.set_thumbnail(url=ctx.author.display_avatar.url)
+        await ctx.reply(embed=embed, mention_author=False)
+
+    @app_commands.command(name="setup_welcome", description="Set the channel for unique member welcome messages (leave empty to disable).")
+    @app_commands.describe(channel="Channel where new members will be welcomed (omit to turn off)")
+    @app_commands.guild_only()
+    async def setup_welcome(self, interaction: discord.Interaction, channel: discord.TextChannel | None = None) -> None:
+        if not await check_mod_access(interaction) or not interaction.guild:
+            return
+        await update_guild_setting(interaction.guild.id, "welcome_channel_id", channel.id if channel else None)
+        desc = (
+            f"New members will now receive unique welcome greetings in {channel.mention}!"
+            if channel
+            else "Welcome messages have been disabled."
+        )
+        embed = make_embed("👋 Welcome Channel Updated", desc, discord.Color.green() if channel else discord.Color.orange())
+        embed.set_footer(text=f"Updated by {interaction.user.name}", icon_url=interaction.user.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @commands.command(name="setup_welcome", aliases=["welcome"])
+    @commands.guild_only()
+    async def prefix_setup_welcome(self, ctx: commands.Context, channel: discord.TextChannel | None = None) -> None:
+        if not await check_prefix_mod_access(ctx) or not ctx.guild:
+            return
+        await update_guild_setting(ctx.guild.id, "welcome_channel_id", channel.id if channel else None)
+        desc = (
+            f"New members will now receive unique welcome greetings in {channel.mention}!"
+            if channel
+            else "Welcome messages have been disabled."
+        )
+        embed = make_embed("👋 Welcome Channel Updated", desc, discord.Color.green() if channel else discord.Color.orange())
+        embed.set_footer(text=f"Updated by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
+        embed.timestamp = discord.utils.utcnow()
+        await ctx.reply(embed=embed, mention_author=False)
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member) -> None:
+        if member.bot:
+            return
+        settings = await get_guild_settings(member.guild.id)
+        channel_id = settings.get("welcome_channel_id")
+        if not channel_id:
+            return
+        channel = member.guild.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return
+
+        ai_line = await generate_custom_ai(
+            "You are Evermore, a warm, witty Discord server bot. Write ONE unique, creative, friendly 1-sentence welcome greeting "
+            f"for a new member joining '{member.guild.name}'. Include their exact mention <@{member.id}> naturally. "
+            "Vary your style every time (playful, cosmic, cozy, or hyped) so no two welcomes sound the same.",
+            f"Welcome {member.display_name} (<@{member.id}>), member #{member.guild.member_count or '?'}!",
+        )
+        if ai_line and f"<@{member.id}>" not in ai_line:
+            ai_line = f"{member.mention} — {ai_line}"
+
+        if not ai_line:
+            choices = [i for i in range(len(WELCOME_FALLBACKS)) if i not in self._recent_welcomes]
+            idx = random.choice(choices or list(range(len(WELCOME_FALLBACKS))))
+            self._recent_welcomes.append(idx)
+            ai_line = WELCOME_FALLBACKS[idx].format(mention=member.mention, server=member.guild.name)
+
+        try:
+            await channel.send(ai_line)
+        except discord.HTTPException:
+            pass
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
+            return
+
+        # 1. Check if the message author just returned from AFK
+        existing_afk = await get_afk(message.guild.id, message.author.id)
+        if existing_afk and (time.time() - existing_afk["since_ts"]) >= 2.0:
+            popped = await pop_afk(message.guild.id, message.author.id)
+            if popped:
+                record, mentions = popped
+                since_str = f"<t:{int(record['since_ts'])}:R>"
+                if mentions:
+                    lines = [
+                        f"<a:arrow_nc:1457455994438287505> <@{m['author_id']}> — *\"{m['preview']}\"* • [Jump to Message]({m['jump_url']})"
+                        for m in mentions[-10:]
+                    ]
+                    extra = f"\n*...and {len(mentions) - 10} earlier mentions*" if len(mentions) > 10 else ""
+                    desc = (
+                        f"Welcome back {message.author.mention}! You went AFK {since_str}.\n\n"
+                        f"**Missed Mentions ({len(mentions)}):**\n" + "\n".join(lines) + extra
+                    )
+                else:
+                    desc = f"Welcome back {message.author.mention}! You went AFK {since_str} (no missed mentions)."
+
+                wb_embed = make_embed("👋 Welcome Back!", desc[:4000], discord.Color.green())
+                wb_embed.set_thumbnail(url=message.author.display_avatar.url)
+                try:
+                    await message.reply(embed=wb_embed, mention_author=False, delete_after=30 if not mentions else None)
+                except discord.HTTPException:
+                    pass
+
+        # 2. Check if any mentioned or replied-to user is AFK
+        targets_to_check: dict[int, discord.abc.User] = {
+            u.id: u for u in message.mentions if not u.bot and u.id != message.author.id
+        }
+        if message.reference and message.reference.message_id:
+            ref_msg = message.reference.resolved
+            if not isinstance(ref_msg, discord.Message):
+                try:
+                    ref_msg = await message.channel.fetch_message(message.reference.message_id)
+                except discord.HTTPException:
+                    ref_msg = None
+            if isinstance(ref_msg, discord.Message) and not ref_msg.author.bot and ref_msg.author.id != message.author.id:
+                targets_to_check[ref_msg.author.id] = ref_msg.author
+
+        if targets_to_check:
+            snippet = " ".join(message.content.split())[:60] or "[Attachment/Embed]"
+            afk_notices: list[str] = []
+            for uid, target_user in targets_to_check.items():
+                afk_rec = await get_afk(message.guild.id, uid)
+                if afk_rec:
+                    await add_afk_mention(
+                        message.guild.id,
+                        uid,
+                        message.author.id,
+                        message.jump_url,
+                        snippet,
+                        time.time(),
+                    )
+                    afk_notices.append(
+                        f"💤 They are currently AFK: **{afk_rec['reason']}** *(since <t:{int(afk_rec['since_ts'])}:R>)*"
+                    )
+            if afk_notices:
+                try:
+                    await message.reply("\n".join(afk_notices), mention_author=False, delete_after=12)
+                except discord.HTTPException:
+                    pass
+
+        if not message.reference or not message.reference.message_id:
+            return
+
+        low = message.content.lower().strip()
+        # Strip leading bot mention or prefix if any
+        if self.bot.user:
+            low = low.replace(f"<@{self.bot.user.id}>", "").replace(f"<@!{self.bot.user.id}>", "").strip()
+        low = low.lstrip("!.?~$-").strip()
+
+        wants_emoji = low in ("add emoji", "add emojis", "steal emoji", "steal emojis")
+        wants_sticker = low in ("add sticker", "add stickers", "steal sticker", "steal stickers")
+        if not (wants_emoji or wants_sticker):
+            return
+
+        if not _can_add_assets(message.author):
+            await message.reply(
+                embed=make_embed(
+                    "🔒 Access Denied",
+                    "You are ineligible to add emojis or stickers to this server.",
+                    discord.Color.red(),
+                ),
+                delete_after=8,
+            )
+            return
+
+        try:
+            ref_msg = message.reference.resolved
+            if not isinstance(ref_msg, discord.Message):
+                ref_msg = await message.channel.fetch_message(message.reference.message_id)
+        except discord.HTTPException:
+            return
+
+        if wants_sticker:
+            if not ref_msg.stickers:
+                await message.reply("That message doesn't contain any sticker.", delete_after=6)
+                return
+            sticker = ref_msg.stickers[0]
+            embed = make_embed(
+                "✨ Add Sticker to Server?",
+                f"Found sticker **`{sticker.name}`** (`{sticker.format.name}`).\nClick **Add Sticker to Server** below to add it!",
+                discord.Color.blurple(),
+            )
+            embed.set_thumbnail(url=sticker.url)
+            await message.reply(embed=embed, view=AddStickerView(sticker, message.author.id))
+            return
+
+        # wants_emoji: find external custom emojis not already in this server
+        server_emoji_ids = {e.id for e in message.guild.emojis}
+        seen_ids: set[int] = set()
+        external: list[tuple[bool, str, int]] = []
+        for anim_str, name, id_str in CUSTOM_EMOJI_RE.findall(ref_msg.content):
+            eid = int(id_str)
+            if eid not in server_emoji_ids and eid not in seen_ids:
+                seen_ids.add(eid)
+                external.append((bool(anim_str), name, eid))
+
+        if not external:
+            await message.reply(
+                "No external custom emojis found in that message (or they are already in this server).",
+                delete_after=6,
+            )
+            return
+
+        view = AddEmojiView(external, message.author.id)
+        await message.reply(embed=view.build_prompt_embed(message.guild.name), view=view)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(Community(bot))
