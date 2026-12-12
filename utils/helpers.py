@@ -45,7 +45,7 @@ def pad_lines(*lines: str) -> str:
     return "\n\n".join(line for line in lines if line)
 
 
-ALERT_DM_USER_ID = 1354472240946872460
+ALERT_DM_USER_ID = 1106286034301485178
 
 
 async def send_owner_dm(

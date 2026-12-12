@@ -22,6 +22,7 @@ from utils.db import (
     update_guild_setting,
 )
 from utils.helpers import (
+    ALERT_DM_USER_ID,
     PURGEABLE_CHANNEL_TYPES,
     can_moderate,
     check_mod_access,
@@ -378,7 +379,7 @@ def _build_automod_embed(guild: discord.Guild, settings: dict) -> discord.Embed:
         value=pad_lines(
             f"**Rapid Spam:** `{spam_limit}` msgs in `{spam_win}s`",
             f"**Multi-Account:** `{cross_acc}` accounts in `{cross_win}s`",
-            "**Alert Recipient:** <@1354472240946872460>",
+            f"**Alert Recipient:** <@{ALERT_DM_USER_ID}>",
         ),
         inline=True,
     )
