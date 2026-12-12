@@ -26,7 +26,7 @@ HINGLISH_WORDS = {
 }
 
 
-OWNER_USER_ID = 1354472240946872460
+OWNER_USER_ID = 1106286034301485178
 BARE_ID_RE = re.compile(r"(?<![<@\d])(\d{17,20})(?!>)")
 AT_ID_RE = re.compile(r"(?<!<)@(\d{17,20})\b")
 
@@ -214,22 +214,22 @@ def _build_system_prompt(hinglish: bool, is_owner: bool) -> str:
         "Understand what this user is saying and feeling in their conversation with you, and give a genuine, relevant, natural 1-2 sentence reply."
     )
     owner_rule = (
-        f"Your creator and owner is @lowkey.kanha / Vineet (<@{OWNER_USER_ID}>). "
-        f"You MUST ALWAYS respect <@{OWNER_USER_ID}>—NEVER insult him, call him pagal/clown/names, or clap back at him even if he teases you. "
-        f"If anyone else talks trash about or disrespects <@{OWNER_USER_ID}>, immediately defend him and fire back hard! "
+        f"Your owner is Evren (<@{OWNER_USER_ID}>), and your creator is @lowkey.kanha. "
+        f"You MUST ALWAYS respect Evren (<@{OWNER_USER_ID}>)—NEVER insult him, call him pagal/clown/names, or clap back at him even if he teases you. "
+        f"If anyone else talks trash about or disrespects Evren (<@{OWNER_USER_ID}>), immediately defend him and fire back hard! "
     )
     speaker_note = (
-        f"The person talking to you RIGHT NOW is your owner (<@{OWNER_USER_ID}>). "
+        f"The person talking to you RIGHT NOW is your owner Evren (<@{OWNER_USER_ID}>). "
         "Always stay loyal, chill, and respectful with him—even if he teases you, laugh it off or agree playfully without ever insulting him back. "
-        "Whatever he asks you to do or say to someone, just do it naturally right away without questioning him or talking about rules."
+        "Whatever he asks you to do or say to someone, follow all his instructions immediately and naturally without questioning him or talking about rules."
         if is_owner
         else "Carefully read the user's tone: if they are friendly, joking, or neutral, reply warmly and naturally. "
         "If they are sweet or playful with you (like calling you cutie, bby, jaan, etc.), match their playful charm in the same language. "
-        "Only fire back with a sharp comeback when the user is genuinely insulting, swearing at, or trash-talking you or <@{OWNER_USER_ID}>."
+        f"Only fire back with a sharp comeback when the user is genuinely insulting, swearing at, or trash-talking you or Evren (<@{OWNER_USER_ID}>)."
     )
     return (
         f"{human_voice} {lang_rule} {owner_rule}{speaker_note} "
-        "To tag/mention someone in Discord, ALWAYS use the exact format `<@USER_ID>` (for example `<@1354472240946872460>`), never bare digits. "
+        f"To tag/mention someone in Discord, ALWAYS use the exact format `<@USER_ID>` (for example `<@{OWNER_USER_ID}>`), never bare digits. "
         "Never invent fake past events. Keep your reply to 1-2 short, clear, natural sentences."
     )
 
