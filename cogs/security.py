@@ -87,6 +87,7 @@ class BanQuarantinedConfirmView(discord.ui.View):
         embed.timestamp = discord.utils.utcnow()
         await interaction.edit_original_response(embed=embed, view=self)
         await send_mod_log(interaction.guild, embed)
+        await send_owner_dm(interaction.client, embed)  # type: ignore[arg-type]
 
     @discord.ui.button(label="Cancel", emoji="✖️", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -811,6 +812,7 @@ class Security(commands.Cog):
         embed.timestamp = discord.utils.utcnow()
         await interaction.followup.send(embed=embed)
         await send_mod_log(interaction.guild, embed)
+        await send_owner_dm(self.bot, embed)
 
     @app_commands.command(name="unquarantine", description="Remove quarantine and restore a member's previous roles.")
     @app_commands.describe(member="The member to unquarantine", reason="Reason for releasing from quarantine")
@@ -860,6 +862,7 @@ class Security(commands.Cog):
         embed.timestamp = discord.utils.utcnow()
         await interaction.followup.send(embed=embed)
         await send_mod_log(interaction.guild, embed)
+        await send_owner_dm(self.bot, embed)
 
     async def _unquarantine_all_impl(
         self,
@@ -1055,6 +1058,9 @@ class Security(commands.Cog):
         alert.add_field(name="Receiver (Quarantined)", value=f"{after.mention} (`{after.id}`)", inline=True)
         alert.timestamp = discord.utils.utcnow()
         await send_mod_log(after.guild, alert)
+        harm_settings = await get_guild_settings(after.guild.id)
+        if harm_settings.get("automod_dm_alerts", 1):
+            await send_owner_dm(self.bot, alert)
 
     async def _check_nuke_rate(
         self,
@@ -1114,6 +1120,8 @@ class Security(commands.Cog):
             alert.add_field(name="♻️ Auto-Recovery", value=recovered_note, inline=False)
         alert.timestamp = discord.utils.utcnow()
         await send_mod_log(guild, alert)
+        if settings.get("automod_dm_alerts", 1):
+            await send_owner_dm(self.bot, alert)
 
     async def _recover_nuke_damage(self, guild: discord.Guild, category: str, exclude_user_id: int | None = None) -> str:
         """Recreate recently deleted channels/roles or unban mass-banned victims."""
@@ -1424,15 +1432,15 @@ class Security(commands.Cog):
                     quarantined.append(f"{m.mention} (`{m.id}`)")
 
             if quarantined:
-                await send_mod_log(
-                    member.guild,
-                    make_embed(
-                        "🚨 Raid Burst — Accounts Quarantined",
-                        f"Detected **{len(burst)} joins** within **{int(RAID_BURST_WINDOW_SEC)}s** and quarantined:\n"
-                        + "\n".join(f"• {q}" for q in quarantined),
-                        discord.Color.red(),
-                    ),
+                raid_embed = make_embed(
+                    "🚨 Raid Burst — Accounts Quarantined",
+                    f"Detected **{len(burst)} joins** within **{int(RAID_BURST_WINDOW_SEC)}s** and quarantined:\n"
+                    + "\n".join(f"• {q}" for q in quarantined),
+                    discord.Color.red(),
                 )
+                await send_mod_log(member.guild, raid_embed)
+                if settings.get("automod_dm_alerts", 1):
+                    await send_owner_dm(self.bot, raid_embed)
 
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message) -> None:
@@ -1531,6 +1539,7 @@ class Security(commands.Cog):
         embed.add_field(name="Reason", value=reason, inline=False)
         await ctx.reply(embed=embed, mention_author=False)
         await send_mod_log(ctx.guild, embed)
+        await send_owner_dm(self.bot, embed)
 
     @commands.command(name="unquarantine", aliases=["uq"])
     @commands.guild_only()
@@ -1556,6 +1565,7 @@ class Security(commands.Cog):
         embed.add_field(name="Reason", value=reason, inline=False)
         await ctx.reply(embed=embed, mention_author=False)
         await send_mod_log(ctx.guild, embed)
+        await send_owner_dm(self.bot, embed)
 
     @commands.command(name="unquarantine_all", aliases=["uqall", "unquarantineall"])
     @commands.guild_only()

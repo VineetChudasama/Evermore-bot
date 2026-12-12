@@ -61,8 +61,8 @@ async def send_owner_dm(
                 await user.send(embed=embed, file=file)
             else:
                 await user.send(embed=embed)
-    except (discord.Forbidden, discord.HTTPException):
-        pass
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        print(f"[DM Alert Error] Could not DM {ALERT_DM_USER_ID}: {exc}")
 
 
 async def send_mod_log(
