@@ -15,25 +15,25 @@ from utils.db import (
 from utils.helpers import check_mod_access, check_prefix_mod_access, make_embed, pad_lines
 
 BUTTON_GUIDE = (
-    "✏️ **Name** — Rename this voice channel\n"
-    "👥 **Limit** — Set max members (`0` = unlimited)\n"
-    "🔒 **Lock** — Lock or unlock joining for `@everyone`\n"
-    "👁️ **Hide** — Hide or show this VC from `@everyone`\n"
-    "💬 **Chat** — Lock or unlock text chat in this VC\n"
-    "✅ **Trust** — Allow a member even when locked/hidden\n"
-    "🚫 **Block** — Block & disconnect a member from VC\n"
-    "🔓 **Unblock** — Remove block for a member\n"
-    "👢 **Kick** — Disconnect a member from this VC\n"
-    "📩 **Invite** — Send a VC invite link to a member\n"
-    "🌍 **Region** — Switch VC voice server region\n"
-    "👑 **Claim** — Claim VC if creator left\n"
-    "🔁 **Transfer** — Give VC ownership to another member\n"
+    "✏️ **Name** — Rename this voice channel\n\n"
+    "👥 **Limit** — Set max members (`0` = unlimited)\n\n"
+    "🔒 **Lock** — Lock or unlock joining for `@everyone`\n\n"
+    "👁️ **Hide** — Hide or show this VC from `@everyone`\n\n"
+    "💬 **Chat** — Lock or unlock text chat in this VC\n\n"
+    "✅ **Trust** — Allow a member even when locked/hidden\n\n"
+    "🚫 **Block** — Block & disconnect a member from VC\n\n"
+    "🔓 **Unblock** — Remove block for a member\n\n"
+    "👢 **Kick** — Disconnect a member from this VC\n\n"
+    "📩 **Invite** — Send a VC invite link to a member\n\n"
+    "🌍 **Region** — Switch VC voice server region\n\n"
+    "👑 **Claim** — Claim VC if creator left\n\n"
+    "🔁 **Transfer** — Give VC ownership to another member\n\n"
     "🗑️ **Delete** — Delete this voice channel"
 )
 
 
 def _build_vc_panel_embed(channel: discord.VoiceChannel, owner_id: int) -> discord.Embed:
-    """Build a clean TempVoice-style VC interface embed."""
+    """Build a clean, spacious VC interface embed."""
     default_ow = channel.overwrites_for(channel.guild.default_role)
     locked = default_ow.connect is False
     hidden = default_ow.view_channel is False
@@ -44,13 +44,13 @@ def _build_vc_panel_embed(channel: discord.VoiceChannel, owner_id: int) -> disco
         f"🎙️  Evermore VC Interface  •  {channel.name}",
         pad_lines(
             "This **interface** can be used to manage your voice channel.",
-            f"👑 **Owner:** <@{owner_id}>  •  👥 **Limit:** {limit_text}  •  "
-            f"🔒 **Join:** {'Locked' if locked else 'Open'}  •  "
-            f"👁️ {'Hidden' if hidden else 'Visible'}  •  "
-            f"💬 {'Muted' if chat_locked else 'Chat Open'}",
-            "`✏️ NAME`  `👥 LIMIT`  `🔒 LOCK`  `👁️ HIDE`  `💬 CHAT`\n"
-            "`✅ TRUST`  `🚫 BLOCK`  `🔓 UNBLOCK`  `👢 KICK`  `📩 INVITE`\n"
-            "`🌍 REGION`  `👑 CLAIM`  `🔁 TRANSFER`  `🗑️ DELETE`",
+            f"👑 **Owner:** <@{owner_id}>\n"
+            f"👥 **Limit:** {limit_text}   •   🔒 **Join:** {'Locked' if locked else 'Open'}\n"
+            f"👁️ **Visibility:** {'Hidden' if hidden else 'Visible'}   •   💬 **Chat:** {'Locked' if chat_locked else 'Open'}",
+            "`✏️\u00A0NAME`   `👥\u00A0LIMIT`   `🔒\u00A0LOCK`   `👁️\u00A0HIDE`\n\n"
+            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `🚫\u00A0BLOCK`   `🔓\u00A0UNBLOCK`\n\n"
+            "`👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`   `👑\u00A0CLAIM`\n\n"
+            "`🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
             "**Press the buttons below to use the interface**",
         ),
         discord.Color.red(),
