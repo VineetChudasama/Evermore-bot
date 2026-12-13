@@ -190,12 +190,24 @@ class VCUserActionView(discord.ui.View):
             "trust": "Select a member to trust (allow join/view)...",
             "block": "Select a member to block & disconnect...",
             "unblock": "Select a member to unblock...",
-            "kick": "Select a member to disconnect from VC...",
+            "kick": "Select a VC member to disconnect...",
             "invite": "Select a member to invite via DM...",
-            "transfer": "Select a member to transfer VC ownership to...",
+            "transfer": "Select a VC member to transfer ownership to...",
         }
-        select = discord.ui.UserSelect(placeholder=placeholders[action], min_values=1, max_values=1)
-        select.callback = self._on_select
+        if action in ("kick", "transfer"):
+            vc_members = [m for m in channel.members if m.id != owner_id][:25]
+            options = [
+                discord.SelectOption(
+                    label=m.display_name[:100],
+                    description=f"@{m.name} ({m.id})"[:100],
+                    value=str(m.id),
+                )
+                for m in vc_members
+            ]
+            select: discord.ui.Item = discord.ui.Select(placeholder=placeholders[action], options=options)
+        else:
+            select = discord.ui.UserSelect(placeholder=placeholders[action], min_values=1, max_values=1)
+        select.callback = self._on_select  # type: ignore[attr-defined]
         self.add_item(select)
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
@@ -405,8 +417,11 @@ class TempVCControlView(discord.ui.View):
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
             return
+        if not any(m.id != owner_id for m in channel.members):
+            await interaction.response.send_message("There are no other members in this VC to kick.", ephemeral=True)
+            return
         await interaction.response.send_message(
-            "Select a member to disconnect from this VC:",
+            "Select a member currently in this VC to disconnect:",
             view=VCUserActionView("kick", channel, owner_id, interaction.message),
             ephemeral=True,
         )
@@ -460,8 +475,11 @@ class TempVCControlView(discord.ui.View):
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
             return
+        if not any(m.id != owner_id for m in channel.members):
+            await interaction.response.send_message("There are no other members in this VC to transfer ownership to.", ephemeral=True)
+            return
         await interaction.response.send_message(
-            "Select a member to transfer ownership to:",
+            "Select a member currently in this VC to transfer ownership to:",
             view=VCUserActionView("transfer", channel, owner_id, interaction.message),
             ephemeral=True,
         )
