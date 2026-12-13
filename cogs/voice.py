@@ -24,7 +24,7 @@ BUTTON_GUIDE = (
     "💬 **Chat** — Lock or unlock text chat in this VC\n\n"
     "✅ **Trust** — Allow a member even when locked/hidden\n\n"
     "🚫 **Block** — Block & disconnect a member from VC\n\n"
-    "🔓 **Unblock** — Remove block for a member\n\n"
+    "🟢 **Unblock** — Remove block for a member\n\n"
     "👢 **Kick** — Disconnect a member from this VC\n\n"
     "📩 **Invite** — Send a VC invite link to a member\n\n"
     "🌍 **Region** — Switch VC voice server region\n\n"
@@ -50,7 +50,7 @@ def _build_vc_panel_embed(channel: discord.VoiceChannel, owner_id: int) -> disco
             f"👥 **Limit:** {limit_text}   •   🔒 **Join:** {'Locked' if locked else 'Open'}\n"
             f"👁️ **Visibility:** {'Hidden' if hidden else 'Visible'}   •   💬 **Chat:** {'Locked' if chat_locked else 'Open'}",
             "`✏️\u00A0NAME`   `👥\u00A0LIMIT`   `🔒\u00A0LOCK`   `👁️\u00A0HIDE`\n\n"
-            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `🚫\u00A0BLOCK`   `🔓\u00A0UNBLOCK`\n\n"
+            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `🚫\u00A0BLOCK`   `🟢\u00A0UNBLOCK`\n\n"
             "`👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`   `👑\u00A0CLAIM`\n\n"
             "`🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
             "**Press the buttons below to use the interface**",
@@ -76,7 +76,7 @@ def _build_demo_vc_panel_embed(author_id: int) -> discord.Embed:
             "👥 **Limit:** `Unlimited`   •   🔒 **Join:** Open\n"
             "👁️ **Visibility:** Visible   •   💬 **Chat:** Open",
             "`✏️\u00A0NAME`   `👥\u00A0LIMIT`   `🔒\u00A0LOCK`   `👁️\u00A0HIDE`\n\n"
-            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `🚫\u00A0BLOCK`   `🔓\u00A0UNBLOCK`\n\n"
+            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `🚫\u00A0BLOCK`   `🟢\u00A0UNBLOCK`\n\n"
             "`👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`   `👑\u00A0CLAIM`\n\n"
             "`🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
             "**Press the buttons below to use the interface**",
@@ -424,7 +424,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="🔓", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_unblock", row=1)
+    @discord.ui.button(emoji="🟢", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_unblock", row=1)
     async def btn_unblock(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
