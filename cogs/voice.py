@@ -30,7 +30,7 @@ BUTTON_GUIDE = (
     "<:1invite:1581658490768720133> **Invite** — Send a VC invite link to a member\n\n"
     "<:1region:1581658402835275847> **Region** — Switch VC voice server region\n\n"
     "<:bluecrown:1580113392826458153> **Claim** — Claim VC if creator left\n\n"
-    "🔁 **Transfer** — Give VC ownership to another member\n\n"
+    "<:1transfer:1581658066200428705> **Transfer** — Give VC ownership to another member\n\n"
     "<:1delete:1581657979197989075> **Delete** — Delete this voice channel"
 )
 
@@ -53,7 +53,7 @@ def _build_vc_panel_embed(channel: discord.VoiceChannel, owner_id: int) -> disco
             "<:1rename:1581659134493720576> `NAME`   <:1limit:1581659056269959178> `LIMIT`   <:1lock:1581658968864985200> `LOCK`   <:1hide:1581658855279038464> `HIDE`\n\n"
             "<:1chat:1581658769769758730> `CHAT`   <:1trust:1581658675414565045> `TRUST`   <:1untrust:1581658574260670656> `UNTRUST`   <:1block:1581659385820876820> `BLOCK`\n\n"
             "<:1unblock:1581659306594406470> `UNBLOCK`   <:1kick:1581659242274889859> `KICK`   <:1invite:1581658490768720133> `INVITE`   <:1region:1581658402835275847> `REGION`\n\n"
-            "<:bluecrown:1580113392826458153> `CLAIM`   🔁 `TRANSFER`   <:1delete:1581657979197989075> `DELETE`",
+            "<:bluecrown:1580113392826458153> `CLAIM`   <:1transfer:1581658066200428705> `TRANSFER`   <:1delete:1581657979197989075> `DELETE`",
             "**Press the buttons below to use the interface**",
         ),
         discord.Color.red(),
@@ -79,7 +79,7 @@ def _build_demo_vc_panel_embed(author_id: int) -> discord.Embed:
             "<:1rename:1581659134493720576> `NAME`   <:1limit:1581659056269959178> `LIMIT`   <:1lock:1581658968864985200> `LOCK`   <:1hide:1581658855279038464> `HIDE`\n\n"
             "<:1chat:1581658769769758730> `CHAT`   <:1trust:1581658675414565045> `TRUST`   <:1untrust:1581658574260670656> `UNTRUST`   <:1block:1581659385820876820> `BLOCK`\n\n"
             "<:1unblock:1581659306594406470> `UNBLOCK`   <:1kick:1581659242274889859> `KICK`   <:1invite:1581658490768720133> `INVITE`   <:1region:1581658402835275847> `REGION`\n\n"
-            "<:bluecrown:1580113392826458153> `CLAIM`   🔁 `TRANSFER`   <:1delete:1581657979197989075> `DELETE`",
+            "<:bluecrown:1580113392826458153> `CLAIM`   <:1transfer:1581658066200428705> `TRANSFER`   <:1delete:1581657979197989075> `DELETE`",
             "**Press the buttons below to use the interface**",
         ),
         discord.Color.red(),
@@ -563,7 +563,7 @@ class TempVCControlView(discord.ui.View):
         await _refresh_panel_message(interaction.message, channel, interaction.user.id)
         await interaction.response.send_message(f"👑 You are now the owner of {channel.mention}!", ephemeral=True)
 
-    @discord.ui.button(emoji="🔁", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_transfer", row=2)
+    @discord.ui.button(emoji="<:1transfer:1581658066200428705>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_transfer", row=2)
     async def btn_transfer(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
