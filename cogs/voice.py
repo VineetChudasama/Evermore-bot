@@ -124,15 +124,23 @@ async def _resolve_vc_and_owner(
 
 
 async def _grant_in_vc_chat(channel: discord.VoiceChannel, member: discord.Member) -> None:
-    """Allow a member currently inside the VC to see and send messages in its chat."""
+    """Allow a member currently inside the VC to see, chat, and send media in its chat."""
     ow = channel.overwrites_for(member)
     if ow.connect is False:
         return
-    if ow.view_channel is True and ow.send_messages is True and ow.read_message_history is True:
+    if (
+        ow.view_channel is True
+        and ow.send_messages is True
+        and ow.read_message_history is True
+        and ow.attach_files is True
+        and ow.embed_links is True
+    ):
         return
     ow.view_channel = True
     ow.send_messages = True
     ow.read_message_history = True
+    ow.attach_files = True
+    ow.embed_links = True
     try:
         await channel.set_permissions(member, overwrite=ow, reason="Present in VC chat access")
     except (discord.Forbidden, discord.HTTPException):
@@ -290,6 +298,8 @@ class VCUserActionView(discord.ui.View):
             ow.view_channel = True
             ow.send_messages = True
             ow.read_message_history = True
+            ow.attach_files = True
+            ow.embed_links = True
             await self.channel.set_permissions(member, overwrite=ow, reason=f"Trusted by VC owner {interaction.user}")
             msg = f"✅ {member.mention} can now join, view, and chat in {self.channel.mention} even when locked/hidden."
         elif self.action == "untrust":
@@ -320,6 +330,8 @@ class VCUserActionView(discord.ui.View):
             ow.view_channel = True
             ow.send_messages = True
             ow.read_message_history = True
+            ow.attach_files = True
+            ow.embed_links = True
             await self.channel.set_permissions(member, overwrite=ow, reason=f"Invited by VC owner {interaction.user}")
             try:
                 invite = await self.channel.create_invite(max_age=600, max_uses=5, reason=f"VC invite by {interaction.user}")
@@ -694,6 +706,8 @@ class Voice(commands.Cog):
                         ow.view_channel = True
                         ow.send_messages = True
                         ow.read_message_history = True
+                        ow.attach_files = True
+                        ow.embed_links = True
                         overwrites[member] = ow
                         if member.guild.me:
                             bot_ow = overwrites.get(member.guild.me, discord.PermissionOverwrite())
