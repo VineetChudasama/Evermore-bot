@@ -606,8 +606,8 @@ class Voice(commands.Cog):
                 view=TempVCControlView(),
             )
             await channel.send(embed=_build_vc_guide_embed())
-        except (discord.Forbidden, discord.HTTPException):
-            pass
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            print(f"[TempVC Panel Error] guild={channel.guild.id} channel={channel.id}: {exc}")
 
     @commands.Cog.listener()
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
@@ -695,6 +695,15 @@ class Voice(commands.Cog):
                         ow.send_messages = True
                         ow.read_message_history = True
                         overwrites[member] = ow
+                        if member.guild.me:
+                            bot_ow = overwrites.get(member.guild.me, discord.PermissionOverwrite())
+                            bot_ow.view_channel = True
+                            bot_ow.connect = True
+                            bot_ow.manage_channels = True
+                            bot_ow.move_members = True
+                            bot_ow.send_messages = True
+                            bot_ow.embed_links = True
+                            overwrites[member.guild.me] = bot_ow
 
                         if after.channel.category:
                             new_vc = await after.channel.category.create_voice_channel(
