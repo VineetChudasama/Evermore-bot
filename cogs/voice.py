@@ -17,21 +17,32 @@ from utils.helpers import check_mod_access, check_prefix_mod_access, make_embed,
 DEMO_PANEL_ROLE_ID = 1452268840544243742
 
 BUTTON_GUIDE = (
-    "✏️ **Name** — Rename this voice channel\n\n"
-    "👥 **Limit** — Set max members (`0` = unlimited)\n\n"
-    "🔒 **Lock** — Lock or unlock joining for `@everyone`\n\n"
-    "👁️ **Hide** — Hide or show this VC from `@everyone`\n\n"
-    "💬 **Chat** — Lock or unlock text chat in this VC\n\n"
-    "✅ **Trust** — Allow a member even when locked/hidden\n\n"
-    "➖ **Untrust** — Remove trust access from a trusted member\n\n"
-    "🚫 **Block** — Block & disconnect a member from VC\n\n"
-    "🟢 **Unblock** — Remove block for a member\n\n"
-    "👢 **Kick** — Disconnect a member from this VC\n\n"
-    "📩 **Invite** — Send a VC invite link to a member\n\n"
-    "🌍 **Region** — Switch VC voice server region\n\n"
-    "👑 **Claim** — Claim VC if creator left\n\n"
-    "🔁 **Transfer** — Give VC ownership to another member\n\n"
-    "🗑️ **Delete** — Delete this voice channel"
+    "<:rename:1581646267317223554> **Name** — Rename this voice channel\n\n"
+    "<:limit:1581646208949166253> **Limit** — Set max members (`0` = unlimited)\n\n"
+    "<:lock:1581646146827460628> **Lock** — Lock or unlock joining for `@everyone`\n\n"
+    "<:hide:1581646094083956756> **Hide** — Hide or show this VC from `@everyone`\n\n"
+    "<:chat:1581646035791511652> **Chat** — Lock or unlock text chat in this VC\n\n"
+    "<:trust:1581645976748429463> **Trust** — Allow a member even when locked/hidden\n\n"
+    "<:untrust:1581645915872034896> **Untrust** — Remove trust access from a trusted member\n\n"
+    "<:block:1581645830467625145> **Block** — Block & disconnect a member from VC\n\n"
+    "<:unblock:1581645766840287332> **Unblock** — Remove block for a member\n\n"
+    "<:kick:1581645574996758540> **Kick** — Disconnect a member from this VC\n\n"
+    "<:invite:1581645455354495046> **Invite** — Send a VC invite link to a member\n\n"
+    "<:region:1581645383585505411> **Region** — Switch VC voice server region\n\n"
+    "<:claim:1581645293408223424> **Claim** — Claim VC if creator left\n\n"
+    "<:transfer:1581645175850016819> **Transfer** — Give VC ownership to another member\n\n"
+    "<:delete:1581645090668027944> **Delete** — Delete this voice channel"
+)
+
+VC_KEY_GRID = (
+    "<:rename:1581646267317223554>\u00A0**NAME**   <:limit:1581646208949166253>\u00A0**LIMIT**   "
+    "<:lock:1581646146827460628>\u00A0**LOCK**   <:hide:1581646094083956756>\u00A0**HIDE**\n\n"
+    "<:chat:1581646035791511652>\u00A0**CHAT**   <:trust:1581645976748429463>\u00A0**TRUST**   "
+    "<:untrust:1581645915872034896>\u00A0**UNTRUST**   <:block:1581645830467625145>\u00A0**BLOCK**\n\n"
+    "<:unblock:1581645766840287332>\u00A0**UNBLOCK**   <:kick:1581645574996758540>\u00A0**KICK**   "
+    "<:invite:1581645455354495046>\u00A0**INVITE**   <:region:1581645383585505411>\u00A0**REGION**\n\n"
+    "<:claim:1581645293408223424>\u00A0**CLAIM**   <:transfer:1581645175850016819>\u00A0**TRANSFER**   "
+    "<:delete:1581645090668027944>\u00A0**DELETE**"
 )
 
 
@@ -47,13 +58,10 @@ def _build_vc_panel_embed(channel: discord.VoiceChannel, owner_id: int) -> disco
         f"🎙️  Evermore VC Interface  •  {channel.name}",
         pad_lines(
             "This **interface** can be used to manage your voice channel.",
-            f"👑 **Owner:** <@{owner_id}>\n"
-            f"👥 **Limit:** {limit_text}   •   🔒 **Join:** {'Locked' if locked else 'Open'}\n"
-            f"👁️ **Visibility:** {'Hidden' if hidden else 'Visible'}   •   💬 **Chat:** {'Locked' if chat_locked else 'Open'}",
-            "`✏️\u00A0NAME`   `👥\u00A0LIMIT`   `🔒\u00A0LOCK`   `👁️\u00A0HIDE`\n\n"
-            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `➖\u00A0UNTRUST`   `🚫\u00A0BLOCK`\n\n"
-            "`🟢\u00A0UNBLOCK`   `👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`\n\n"
-            "`👑\u00A0CLAIM`   `🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
+            f"<:claim:1581645293408223424> **Owner:** <@{owner_id}>\n"
+            f"<:limit:1581646208949166253> **Limit:** {limit_text}   •   <:lock:1581646146827460628> **Join:** {'Locked' if locked else 'Open'}\n"
+            f"<:hide:1581646094083956756> **Visibility:** {'Hidden' if hidden else 'Visible'}   •   <:chat:1581646035791511652> **Chat:** {'Locked' if chat_locked else 'Open'}",
+            VC_KEY_GRID,
             "**Press the buttons below to use the interface**",
         ),
         discord.Color.red(),
@@ -73,13 +81,10 @@ def _build_demo_vc_panel_embed(author_id: int) -> discord.Embed:
         "🎙️  Evermore VC Interface  •  Demo VC",
         pad_lines(
             "This **interface** can be used to manage your voice channel.",
-            f"👑 **Owner:** <@{author_id}>\n"
-            "👥 **Limit:** `Unlimited`   •   🔒 **Join:** Open\n"
-            "👁️ **Visibility:** Visible   •   💬 **Chat:** Open",
-            "`✏️\u00A0NAME`   `👥\u00A0LIMIT`   `🔒\u00A0LOCK`   `👁️\u00A0HIDE`\n\n"
-            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `➖\u00A0UNTRUST`   `🚫\u00A0BLOCK`\n\n"
-            "`🟢\u00A0UNBLOCK`   `👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`\n\n"
-            "`👑\u00A0CLAIM`   `🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
+            f"<:claim:1581645293408223424> **Owner:** <@{author_id}>\n"
+            "<:limit:1581646208949166253> **Limit:** `Unlimited`   •   <:lock:1581646146827460628> **Join:** Open\n"
+            "<:hide:1581646094083956756> **Visibility:** Visible   •   <:chat:1581646035791511652> **Chat:** Open",
+            VC_KEY_GRID,
             "**Press the buttons below to use the interface**",
         ),
         discord.Color.red(),
@@ -385,21 +390,21 @@ class TempVCControlView(discord.ui.View):
         super().__init__(timeout=None)
 
     # Row 0: Core Settings (emoji-only grid)
-    @discord.ui.button(emoji="✏️", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_rename", row=0)
+    @discord.ui.button(emoji="<:rename:1581646267317223554>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_rename", row=0)
     async def btn_rename(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
             return
         await interaction.response.send_modal(RenameVCModal(channel, owner_id, interaction.message))
 
-    @discord.ui.button(emoji="👥", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_limit", row=0)
+    @discord.ui.button(emoji="<:limit:1581646208949166253>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_limit", row=0)
     async def btn_limit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
             return
         await interaction.response.send_modal(LimitVCModal(channel, owner_id, interaction.message))
 
-    @discord.ui.button(emoji="🔒", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_lock", row=0)
+    @discord.ui.button(emoji="<:lock:1581646146827460628>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_lock", row=0)
     async def btn_lock(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -418,7 +423,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="👁️", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_hide", row=0)
+    @discord.ui.button(emoji="<:hide:1581646094083956756>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_hide", row=0)
     async def btn_hide(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -437,7 +442,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="💬", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_chat", row=0)
+    @discord.ui.button(emoji="<:chat:1581646035791511652>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_chat", row=0)
     async def btn_chat(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -453,7 +458,7 @@ class TempVCControlView(discord.ui.View):
         )
 
     # Row 1: Member Controls
-    @discord.ui.button(emoji="✅", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_trust", row=1)
+    @discord.ui.button(emoji="<:trust:1581645976748429463>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_trust", row=1)
     async def btn_trust(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -464,7 +469,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="➖", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_untrust", row=1)
+    @discord.ui.button(emoji="<:untrust:1581645915872034896>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_untrust", row=1)
     async def btn_untrust(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -482,7 +487,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="🚫", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_block", row=1)
+    @discord.ui.button(emoji="<:block:1581645830467625145>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_block", row=1)
     async def btn_block(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -493,7 +498,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="🟢", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_unblock", row=1)
+    @discord.ui.button(emoji="<:unblock:1581645766840287332>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_unblock", row=1)
     async def btn_unblock(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -504,7 +509,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="👢", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_kick", row=1)
+    @discord.ui.button(emoji="<:kick:1581645574996758540>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_kick", row=1)
     async def btn_kick(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -519,7 +524,7 @@ class TempVCControlView(discord.ui.View):
         )
 
     # Row 2: Invite, Region, Ownership & Delete
-    @discord.ui.button(emoji="📩", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_invite", row=2)
+    @discord.ui.button(emoji="<:invite:1581645455354495046>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_invite", row=2)
     async def btn_invite(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -530,8 +535,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    # Row 2: Region, Ownership & Delete
-    @discord.ui.button(emoji="🌍", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_region", row=2)
+    @discord.ui.button(emoji="<:region:1581645383585505411>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_region", row=2)
     async def btn_region(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -542,7 +546,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="👑", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_claim", row=2)
+    @discord.ui.button(emoji="<:claim:1581645293408223424>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_claim", row=2)
     async def btn_claim(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction, allow_claim=True)
         if not channel or not owner_id:
@@ -563,7 +567,7 @@ class TempVCControlView(discord.ui.View):
         await _refresh_panel_message(interaction.message, channel, interaction.user.id)
         await interaction.response.send_message(f"👑 You are now the owner of {channel.mention}!", ephemeral=True)
 
-    @discord.ui.button(emoji="🔁", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_transfer", row=2)
+    @discord.ui.button(emoji="<:transfer:1581645175850016819>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_transfer", row=2)
     async def btn_transfer(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
@@ -577,7 +581,7 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="🗑️", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_delete", row=2)
+    @discord.ui.button(emoji="<:delete:1581645090668027944>", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_delete", row=2)
     async def btn_delete(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
