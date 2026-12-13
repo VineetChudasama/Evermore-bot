@@ -16,6 +16,7 @@ CATEGORY_META = {
     "Games": ("🕹️", "Party & Strategy", "Wordle, Trivia, Checkers, Mines & Imposter", discord.Color.purple()),
     "Community": ("🎁", "Community", "Giveaways & server role directory", discord.Color.magenta()),
     "Chat": ("💬", "Chat", "English & Hinglish conversation settings", discord.Color.green()),
+    "Voice": ("🎙️", "Temp VC", "Custom VC panel & Join-to-Create", discord.Color.teal()),
 }
 
 

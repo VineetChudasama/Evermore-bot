@@ -31,7 +31,8 @@ async def init_db() -> None:
                 automod_spam_window INTEGER NOT NULL DEFAULT 2,
                 automod_cross_spam_accounts INTEGER NOT NULL DEFAULT 2,
                 automod_cross_spam_window INTEGER NOT NULL DEFAULT 15,
-                automod_dm_alerts INTEGER NOT NULL DEFAULT 1
+                automod_dm_alerts INTEGER NOT NULL DEFAULT 1,
+                temp_vc_channel_id INTEGER
             )
             """
         )
@@ -51,6 +52,7 @@ async def init_db() -> None:
             "ALTER TABLE guild_settings ADD COLUMN automod_cross_spam_accounts INTEGER NOT NULL DEFAULT 2",
             "ALTER TABLE guild_settings ADD COLUMN automod_cross_spam_window INTEGER NOT NULL DEFAULT 15",
             "ALTER TABLE guild_settings ADD COLUMN automod_dm_alerts INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE guild_settings ADD COLUMN temp_vc_channel_id INTEGER",
         ):
             try:
                 await db.execute(col_sql)
@@ -154,6 +156,16 @@ async def init_db() -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS temp_vcs (
+                channel_id INTEGER PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                owner_id INTEGER NOT NULL,
+                is_auto_created INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
         await db.commit()
 
 
@@ -194,6 +206,7 @@ async def update_guild_setting(guild_id: int, column: str, value: int | str | No
         "automod_cross_spam_accounts",
         "automod_cross_spam_window",
         "automod_dm_alerts",
+        "temp_vc_channel_id",
     }
     if column not in allowed:
         raise ValueError(f"Invalid setting column: {column}")
@@ -517,6 +530,39 @@ async def get_quarantined_user_ids(guild_id: int) -> list[int]:
         ) as cursor:
             rows = await cursor.fetchall()
             return [row[0] for row in rows]
+
+
+async def save_temp_vc(channel_id: int, guild_id: int, owner_id: int, is_auto_created: bool = False) -> None:
+    """Persist ownership of a voice channel."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO temp_vcs (channel_id, guild_id, owner_id, is_auto_created) VALUES (?, ?, ?, ?)",
+            (channel_id, guild_id, owner_id, int(is_auto_created)),
+        )
+        await db.commit()
+
+
+async def get_temp_vc(channel_id: int) -> dict | None:
+    """Fetch temp VC metadata by channel ID."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM temp_vcs WHERE channel_id = ?", (channel_id,)) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def update_temp_vc_owner(channel_id: int, new_owner_id: int) -> None:
+    """Transfer VC ownership to another user."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE temp_vcs SET owner_id = ? WHERE channel_id = ?", (new_owner_id, channel_id))
+        await db.commit()
+
+
+async def delete_temp_vc(channel_id: int) -> None:
+    """Delete a temp VC record."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM temp_vcs WHERE channel_id = ?", (channel_id,))
+        await db.commit()
 
 
 async def set_afk(guild_id: int, user_id: int, reason: str, since_ts: float) -> None:

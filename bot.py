@@ -20,6 +20,7 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 from cogs.community import GiveawayView
+from cogs.voice import TempVCControlView
 from utils.db import get_guild_settings, init_db
 from utils.helpers import make_embed
 
@@ -33,6 +34,7 @@ COGS = [
     "cogs.games",
     "cogs.community",
     "cogs.chat",
+    "cogs.voice",
 ]
 
 
@@ -58,6 +60,7 @@ class ServerBot(commands.Bot):
     async def setup_hook(self) -> None:
         await init_db()
         self.add_view(GiveawayView())
+        self.add_view(TempVCControlView())
 
         for ext in COGS:
             await self.load_extension(ext)
