@@ -23,6 +23,7 @@ BUTTON_GUIDE = (
     "👁️ **Hide** — Hide or show this VC from `@everyone`\n\n"
     "💬 **Chat** — Lock or unlock text chat in this VC\n\n"
     "✅ **Trust** — Allow a member even when locked/hidden\n\n"
+    "➖ **Untrust** — Remove trust access from a trusted member\n\n"
     "🚫 **Block** — Block & disconnect a member from VC\n\n"
     "🟢 **Unblock** — Remove block for a member\n\n"
     "👢 **Kick** — Disconnect a member from this VC\n\n"
@@ -50,9 +51,9 @@ def _build_vc_panel_embed(channel: discord.VoiceChannel, owner_id: int) -> disco
             f"👥 **Limit:** {limit_text}   •   🔒 **Join:** {'Locked' if locked else 'Open'}\n"
             f"👁️ **Visibility:** {'Hidden' if hidden else 'Visible'}   •   💬 **Chat:** {'Locked' if chat_locked else 'Open'}",
             "`✏️\u00A0NAME`   `👥\u00A0LIMIT`   `🔒\u00A0LOCK`   `👁️\u00A0HIDE`\n\n"
-            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `🚫\u00A0BLOCK`   `🟢\u00A0UNBLOCK`\n\n"
-            "`👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`   `👑\u00A0CLAIM`\n\n"
-            "`🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
+            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `➖\u00A0UNTRUST`   `🚫\u00A0BLOCK`\n\n"
+            "`🟢\u00A0UNBLOCK`   `👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`\n\n"
+            "`👑\u00A0CLAIM`   `🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
             "**Press the buttons below to use the interface**",
         ),
         discord.Color.red(),
@@ -76,9 +77,9 @@ def _build_demo_vc_panel_embed(author_id: int) -> discord.Embed:
             "👥 **Limit:** `Unlimited`   •   🔒 **Join:** Open\n"
             "👁️ **Visibility:** Visible   •   💬 **Chat:** Open",
             "`✏️\u00A0NAME`   `👥\u00A0LIMIT`   `🔒\u00A0LOCK`   `👁️\u00A0HIDE`\n\n"
-            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `🚫\u00A0BLOCK`   `🟢\u00A0UNBLOCK`\n\n"
-            "`👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`   `👑\u00A0CLAIM`\n\n"
-            "`🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
+            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `➖\u00A0UNTRUST`   `🚫\u00A0BLOCK`\n\n"
+            "`🟢\u00A0UNBLOCK`   `👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`\n\n"
+            "`👑\u00A0CLAIM`   `🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
             "**Press the buttons below to use the interface**",
         ),
         discord.Color.red(),
@@ -211,6 +212,7 @@ class VCUserActionView(discord.ui.View):
 
         placeholders = {
             "trust": "Select a member to trust (allow join/view)...",
+            "untrust": "Select a trusted member to untrust...",
             "block": "Select a member to block & disconnect...",
             "unblock": "Select a member to unblock...",
             "kick": "Select a VC member to disconnect...",
@@ -218,16 +220,34 @@ class VCUserActionView(discord.ui.View):
             "transfer": "Select a VC member to transfer ownership to...",
         }
         if action in ("kick", "transfer"):
-            vc_members = [m for m in channel.members if m.id != owner_id][:25]
+            target_members = [m for m in channel.members if m.id != owner_id][:25]
             options = [
                 discord.SelectOption(
                     label=m.display_name[:100],
                     description=f"@{m.name} ({m.id})"[:100],
                     value=str(m.id),
                 )
-                for m in vc_members
+                for m in target_members
             ]
             select: discord.ui.Item = discord.ui.Select(placeholder=placeholders[action], options=options)
+        elif action == "untrust":
+            trusted_members = [
+                target
+                for target, ow in channel.overwrites.items()
+                if isinstance(target, discord.Member)
+                and target.id != owner_id
+                and not target.bot
+                and ow.connect is True
+            ][:25]
+            options = [
+                discord.SelectOption(
+                    label=m.display_name[:100],
+                    description=f"@{m.name} ({m.id})"[:100],
+                    value=str(m.id),
+                )
+                for m in trusted_members
+            ]
+            select = discord.ui.Select(placeholder=placeholders[action], options=options)
         else:
             select = discord.ui.UserSelect(placeholder=placeholders[action], min_values=1, max_values=1)
         select.callback = self._on_select  # type: ignore[attr-defined]
@@ -254,6 +274,9 @@ class VCUserActionView(discord.ui.View):
             ow.view_channel = True
             await self.channel.set_permissions(member, overwrite=ow, reason=f"Trusted by VC owner {interaction.user}")
             msg = f"✅ {member.mention} can now join and see {self.channel.mention} even when locked/hidden."
+        elif self.action == "untrust":
+            await self.channel.set_permissions(member, overwrite=None, reason=f"Untrusted by VC owner {interaction.user}")
+            msg = f"➖ Removed trust permissions for {member.mention}."
         elif self.action == "block":
             ow = self.channel.overwrites_for(member)
             ow.connect = False
@@ -413,6 +436,24 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
+    @discord.ui.button(emoji="➖", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_untrust", row=1)
+    async def btn_untrust(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        channel, owner_id = await _resolve_vc_and_owner(interaction)
+        if not channel or not owner_id:
+            return
+        has_trusted = any(
+            isinstance(target, discord.Member) and target.id != owner_id and not target.bot and ow.connect is True
+            for target, ow in channel.overwrites.items()
+        )
+        if not has_trusted:
+            await interaction.response.send_message("You haven't trusted any members in this VC yet.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "Select a trusted member to untrust:",
+            view=VCUserActionView("untrust", channel, owner_id, interaction.message),
+            ephemeral=True,
+        )
+
     @discord.ui.button(emoji="🚫", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_block", row=1)
     async def btn_block(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
@@ -449,7 +490,8 @@ class TempVCControlView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(emoji="📩", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_invite", row=1)
+    # Row 2: Invite, Region, Ownership & Delete
+    @discord.ui.button(emoji="📩", style=discord.ButtonStyle.secondary, custom_id="evermore_vc_invite", row=2)
     async def btn_invite(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         channel, owner_id = await _resolve_vc_and_owner(interaction)
         if not channel or not owner_id:
