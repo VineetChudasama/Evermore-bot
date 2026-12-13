@@ -14,6 +14,8 @@ from utils.db import (
 )
 from utils.helpers import check_mod_access, check_prefix_mod_access, make_embed, pad_lines
 
+DEMO_PANEL_ROLE_ID = 1452268840544243742
+
 BUTTON_GUIDE = (
     "✏️ **Name** — Rename this voice channel\n\n"
     "👥 **Limit** — Set max members (`0` = unlimited)\n\n"
@@ -62,6 +64,27 @@ def _build_vc_panel_embed(channel: discord.VoiceChannel, owner_id: int) -> disco
 def _build_vc_guide_embed() -> discord.Embed:
     """Build the 1-line button guide embed sent below the VC interface."""
     return make_embed("📖  VC Button Guide", BUTTON_GUIDE, discord.Color.dark_grey())
+
+
+def _build_demo_vc_panel_embed(author_id: int) -> discord.Embed:
+    """Build a demo preview of the Evermore VC interface for any text or voice channel."""
+    embed = make_embed(
+        "🎙️  Evermore VC Interface  •  Demo VC",
+        pad_lines(
+            "This **interface** can be used to manage your voice channel.",
+            f"👑 **Owner:** <@{author_id}>\n"
+            "👥 **Limit:** `Unlimited`   •   🔒 **Join:** Open\n"
+            "👁️ **Visibility:** Visible   •   💬 **Chat:** Open",
+            "`✏️\u00A0NAME`   `👥\u00A0LIMIT`   `🔒\u00A0LOCK`   `👁️\u00A0HIDE`\n\n"
+            "`💬\u00A0CHAT`   `✅\u00A0TRUST`   `🚫\u00A0BLOCK`   `🔓\u00A0UNBLOCK`\n\n"
+            "`👢\u00A0KICK`   `📩\u00A0INVITE`   `🌍\u00A0REGION`   `👑\u00A0CLAIM`\n\n"
+            "`🔁\u00A0TRANSFER`   `🗑️\u00A0DELETE`",
+            "**Press the buttons below to use the interface**",
+        ),
+        discord.Color.red(),
+    )
+    embed.set_footer(text="Demo preview — Only the VC creator can use these buttons in a live VC.")
+    return embed
 
 
 async def _resolve_vc_and_owner(
@@ -648,6 +671,39 @@ class Voice(commands.Cog):
             else "Evermore Join-to-Create Temp VC has been disabled."
         )
         await ctx.reply(embed=make_embed("🎙️ Temp VC Updated", desc, discord.Color.green()), mention_author=False)
+
+    @staticmethod
+    def _has_demo_role(member: discord.Member) -> bool:
+        return any(r.id == DEMO_PANEL_ROLE_ID for r in member.roles)
+
+    @app_commands.command(name="demo_vc_panel", description="Display a demo Temp VC control panel in this chat.")
+    @app_commands.guild_only()
+    async def demo_vc_panel(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member) or not self._has_demo_role(interaction.user):
+            await interaction.response.send_message("You are ineligible to use this command.", ephemeral=True)
+            return
+        if not interaction.channel or not hasattr(interaction.channel, "send"):
+            return
+        await interaction.response.send_message("Posted demo VC panel below.", ephemeral=True)
+        await interaction.channel.send(  # type: ignore[union-attr]
+            content=f"{interaction.user.mention} — Manage your VC using the buttons below:",
+            embed=_build_demo_vc_panel_embed(interaction.user.id),
+            view=TempVCControlView(),
+        )
+        await interaction.channel.send(embed=_build_vc_guide_embed())  # type: ignore[union-attr]
+
+    @commands.command(name="demo_vc_panel", aliases=["demovc", "vcpanel_demo"])
+    @commands.guild_only()
+    async def prefix_demo_vc_panel(self, ctx: commands.Context) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member) or not self._has_demo_role(ctx.author):
+            await ctx.reply("You are ineligible to use this command.", delete_after=6, mention_author=False)
+            return
+        await ctx.send(
+            content=f"{ctx.author.mention} — Manage your VC using the buttons below:",
+            embed=_build_demo_vc_panel_embed(ctx.author.id),
+            view=TempVCControlView(),
+        )
+        await ctx.send(embed=_build_vc_guide_embed())
 
 
 async def setup(bot: commands.Bot) -> None:
