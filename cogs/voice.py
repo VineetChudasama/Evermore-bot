@@ -272,8 +272,10 @@ class VCUserActionView(discord.ui.View):
             ow = self.channel.overwrites_for(member)
             ow.connect = True
             ow.view_channel = True
+            ow.send_messages = True
+            ow.read_message_history = True
             await self.channel.set_permissions(member, overwrite=ow, reason=f"Trusted by VC owner {interaction.user}")
-            msg = f"✅ {member.mention} can now join and see {self.channel.mention} even when locked/hidden."
+            msg = f"✅ {member.mention} can now join, view, and chat in {self.channel.mention} even when locked/hidden."
         elif self.action == "untrust":
             await self.channel.set_permissions(member, overwrite=None, reason=f"Untrusted by VC owner {interaction.user}")
             msg = f"➖ Removed trust permissions for {member.mention}."
@@ -300,6 +302,8 @@ class VCUserActionView(discord.ui.View):
             ow = self.channel.overwrites_for(member)
             ow.connect = True
             ow.view_channel = True
+            ow.send_messages = True
+            ow.read_message_history = True
             await self.channel.set_permissions(member, overwrite=ow, reason=f"Invited by VC owner {interaction.user}")
             try:
                 invite = await self.channel.create_invite(max_age=600, max_uses=5, reason=f"VC invite by {interaction.user}")
@@ -655,6 +659,8 @@ class Voice(commands.Cog):
                     ow = overwrites.get(member, discord.PermissionOverwrite())
                     ow.connect = True
                     ow.view_channel = True
+                    ow.send_messages = True
+                    ow.read_message_history = True
                     overwrites[member] = ow
 
                     if after.channel.category:
