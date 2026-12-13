@@ -123,6 +123,22 @@ async def _resolve_vc_and_owner(
     return channel, owner_id
 
 
+async def _grant_in_vc_chat(channel: discord.VoiceChannel, member: discord.Member) -> None:
+    """Allow a member currently inside the VC to see and send messages in its chat."""
+    ow = channel.overwrites_for(member)
+    if ow.connect is False:
+        return
+    if ow.view_channel is True and ow.send_messages is True and ow.read_message_history is True:
+        return
+    ow.view_channel = True
+    ow.send_messages = True
+    ow.read_message_history = True
+    try:
+        await channel.set_permissions(member, overwrite=ow, reason="Present in VC chat access")
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
 async def _refresh_panel_message(panel_msg: discord.Message | None, channel: discord.VoiceChannel, owner_id: int) -> None:
     if not panel_msg:
         return
@@ -392,6 +408,10 @@ class TempVCControlView(discord.ui.View):
         locking = ow.connect is not False
         ow.connect = False if locking else None
         await channel.set_permissions(channel.guild.default_role, overwrite=ow, reason=f"VC lock toggled by {interaction.user}")
+        if locking:
+            for m in channel.members:
+                if not m.bot:
+                    await _grant_in_vc_chat(channel, m)
         await _refresh_panel_message(interaction.message, channel, owner_id)
         await interaction.response.send_message(
             "🔒 VC is now **locked** (`@everyone` cannot join)." if locking else "🔓 VC is now **unlocked**.",
@@ -407,6 +427,10 @@ class TempVCControlView(discord.ui.View):
         hiding = ow.view_channel is not False
         ow.view_channel = False if hiding else None
         await channel.set_permissions(channel.guild.default_role, overwrite=ow, reason=f"VC visibility toggled by {interaction.user}")
+        if hiding:
+            for m in channel.members:
+                if not m.bot:
+                    await _grant_in_vc_chat(channel, m)
         await _refresh_panel_message(interaction.message, channel, owner_id)
         await interaction.response.send_message(
             "👁️ VC is now **hidden** from `@everyone`." if hiding else "👁️ VC is now **visible** to `@everyone`.",
@@ -639,8 +663,8 @@ class Voice(commands.Cog):
         if member.bot:
             return
 
-        # Auto-delete empty Evermore-created temp VCs
-        if before.channel and isinstance(before.channel, discord.VoiceChannel):
+        # Auto-delete empty Evermore-created temp VCs, or clear temporary in-VC chat access on leave
+        if before.channel and isinstance(before.channel, discord.VoiceChannel) and before.channel != after.channel:
             rec = await get_temp_vc(before.channel.id)
             if rec and rec.get("is_auto_created") and len(before.channel.members) == 0:
                 await delete_temp_vc(before.channel.id)
@@ -648,41 +672,52 @@ class Voice(commands.Cog):
                     await before.channel.delete(reason="Temp VC is empty")
                 except (discord.Forbidden, discord.HTTPException):
                     pass
+            else:
+                ow = before.channel.overwrites_for(member)
+                is_owner = rec is not None and rec.get("owner_id") == member.id
+                if not is_owner and ow.connect is None:
+                    try:
+                        await before.channel.set_permissions(member, overwrite=None, reason="Left VC chat access cleanup")
+                    except (discord.Forbidden, discord.HTTPException):
+                        pass
 
-        # Join-to-Create trigger
-        if after.channel and isinstance(after.channel, discord.VoiceChannel):
+        # Join-to-Create trigger & grant VC chat access to members inside any VC
+        if after.channel and isinstance(after.channel, discord.VoiceChannel) and after.channel != before.channel:
             settings = await get_guild_settings(member.guild.id)
-            if settings.get("temp_vc_channel_id") == after.channel.id and member.id not in self._creating_users:
-                self._creating_users.add(member.id)
-                try:
-                    overwrites = dict(after.channel.overwrites)
-                    ow = overwrites.get(member, discord.PermissionOverwrite())
-                    ow.connect = True
-                    ow.view_channel = True
-                    ow.send_messages = True
-                    ow.read_message_history = True
-                    overwrites[member] = ow
+            if settings.get("temp_vc_channel_id") == after.channel.id:
+                if member.id not in self._creating_users:
+                    self._creating_users.add(member.id)
+                    try:
+                        overwrites = dict(after.channel.overwrites)
+                        ow = overwrites.get(member, discord.PermissionOverwrite())
+                        ow.connect = True
+                        ow.view_channel = True
+                        ow.send_messages = True
+                        ow.read_message_history = True
+                        overwrites[member] = ow
 
-                    if after.channel.category:
-                        new_vc = await after.channel.category.create_voice_channel(
-                            name=f"🔊 {member.display_name}'s VC",
-                            overwrites=overwrites,
-                            reason=f"Temp VC created for {member}",
-                        )
-                    else:
-                        new_vc = await member.guild.create_voice_channel(
-                            name=f"🔊 {member.display_name}'s VC",
-                            overwrites=overwrites,
-                            reason=f"Temp VC created for {member}",
-                        )
-                    self._evermore_created.add(new_vc.id)
-                    await save_temp_vc(new_vc.id, member.guild.id, member.id, is_auto_created=True)
-                    await member.move_to(new_vc, reason="Moved to newly created Temp VC")
-                    await self._post_vc_panel(new_vc, member)
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
-                finally:
-                    self._creating_users.discard(member.id)
+                        if after.channel.category:
+                            new_vc = await after.channel.category.create_voice_channel(
+                                name=f"🔊 {member.display_name}'s VC",
+                                overwrites=overwrites,
+                                reason=f"Temp VC created for {member}",
+                            )
+                        else:
+                            new_vc = await member.guild.create_voice_channel(
+                                name=f"🔊 {member.display_name}'s VC",
+                                overwrites=overwrites,
+                                reason=f"Temp VC created for {member}",
+                            )
+                        self._evermore_created.add(new_vc.id)
+                        await save_temp_vc(new_vc.id, member.guild.id, member.id, is_auto_created=True)
+                        await member.move_to(new_vc, reason="Moved to newly created Temp VC")
+                        await self._post_vc_panel(new_vc, member)
+                    except (discord.Forbidden, discord.HTTPException):
+                        pass
+                    finally:
+                        self._creating_users.discard(member.id)
+            else:
+                await _grant_in_vc_chat(after.channel, member)
 
     @app_commands.command(name="setup_tempvc", description="Set the 'Create your VC' voice channel (omit to disable).")
     @app_commands.describe(channel="Voice channel that creates a new VC when joined (omit to disable)")
