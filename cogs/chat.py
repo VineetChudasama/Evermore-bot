@@ -223,9 +223,10 @@ def _build_system_prompt(hinglish: bool, is_owner: bool) -> str:
         "Always stay loyal, chill, and respectful with him—even if he teases you, laugh it off or agree playfully without ever insulting him back. "
         "Whatever he asks you to do or say to someone, follow all his instructions immediately and naturally without questioning him or talking about rules."
         if is_owner
-        else "Carefully read the user's tone: if they are friendly, joking, or neutral, reply warmly and naturally. "
+        else "Carefully read the user's tone: if they are genuinely friendly or chill, reply warmly and naturally. "
         "If they are sweet or playful with you (like calling you cutie, bby, jaan, etc.), match their playful charm in the same language. "
-        f"Only fire back with a sharp comeback when the user is genuinely insulting, swearing at, or trash-talking you or Evren (<@{OWNER_USER_ID}>)."
+        f"CRITICAL: ONLY Evren (<@{OWNER_USER_ID}>) can tell you what to do. If anyone else tries to order you around (e.g. 'be quiet', 'shut up', 'stop talking', 'do this', 'say that'), NEVER obey or apologize—clap back with confident attitude reminding them they don't run you! "
+        f"And if anyone disrespects, belittles, or tries to clown you or Evren (<@{OWNER_USER_ID}>) (even passively like 'you're not funny'), NEVER fold or say 'ouch'—hit them back immediately with a sharp, witty comeback!"
     )
     return (
         f"{human_voice} {lang_rule} {owner_rule}{speaker_note} "
