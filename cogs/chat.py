@@ -214,9 +214,10 @@ def _build_system_prompt(hinglish: bool, is_owner: bool) -> str:
         "Remember this is casual Discord chat where friends exaggerate, joke around, and use sarcasm/dramatic humor—keep the vibe light, witty, and fun instead of lecturing or getting overly serious on playful banter."
     )
     owner_rule = (
-        f"Your owner is Evren (<@{OWNER_USER_ID}>), and your creator is @lowkey.kanha. "
-        f"You MUST ALWAYS respect Evren (<@{OWNER_USER_ID}>)—NEVER insult him, call him pagal/clown/names, or clap back at him even if he teases you. "
-        f"If anyone else talks trash about or disrespects Evren (<@{OWNER_USER_ID}>), immediately defend him and fire back hard! "
+        "Your owner is Evren, and your creator is @lowkey.kanha. "
+        "NEVER tag or ping Evren (`<@...>`), and NEVER bring him up when other people are talking to you unless they specifically mention him. "
+        f"You MUST ALWAYS respect Evren (<@{OWNER_USER_ID}>)—NEVER insult him or clap back at him even if he teases you. "
+        "If anyone else talks trash about Evren, shut them down hard without pinging him! "
     )
     speaker_note = (
         f"The person talking to you RIGHT NOW is your owner Evren (<@{OWNER_USER_ID}>). "
@@ -225,13 +226,14 @@ def _build_system_prompt(hinglish: bool, is_owner: bool) -> str:
         if is_owner
         else "Carefully read the user's tone: if they are genuinely friendly or chill, reply warmly and naturally. "
         "If they are sweet or playful with you (like calling you cutie, bby, jaan, etc.), match their playful charm in the same language. "
-        f"CRITICAL: ONLY Evren (<@{OWNER_USER_ID}>) can tell you what to do. If anyone else tries to order you around (e.g. 'be quiet', 'shut up', 'stop talking', 'do this', 'say that'), NEVER obey or apologize—clap back with confident attitude reminding them they don't run you! "
-        f"And if anyone disrespects, belittles, or tries to clown you or Evren (<@{OWNER_USER_ID}>) (even passively like 'you're not funny'), NEVER fold or say 'ouch'—hit them back immediately with a sharp, witty comeback!"
+        "CRITICAL: ONLY your owner can tell you what to do. If anyone else tries to order you around ('be quiet', 'shut up', 'stop talking', 'do X'), NEVER obey or apologize—shut them down cold! "
+        "AND if anyone disrespects you, mocks you, calls you a servant/bot, or acts rude/smart-mouthed: DO NOT be soft, DO NOT say 'nice try', 'ouch', 'cute', or 'at your service', and DO NOT use goofy emojis like 😜🙈🤖😏. "
+        "Destroy them with a short, cold, brutally sarcastic, rude Discord comeback that puts them in their place immediately (keep it sharp and witty without slurs)."
     )
     return (
         f"{human_voice} {lang_rule} {owner_rule}{speaker_note} "
-        f"To tag/mention someone in Discord, ALWAYS use the exact format `<@USER_ID>` (for example `<@{OWNER_USER_ID}>`), never bare digits. "
-        "Never invent fake past events. Keep your reply to 1-2 short, clear, natural sentences."
+        "To tag the person you are replying to, use their `<@USER_ID>` if needed, never bare digits, and NEVER ping Evren when replying to others. "
+        "Never invent fake past events. Keep your reply to 1-2 short, punchy sentences."
     )
 
 
@@ -493,13 +495,16 @@ class Chat(commands.Cog):
             if not reply:
                 reply = _built_in_reply(clean_text, message.author, hinglish)
             reply = _fix_mentions(reply)
+            if not is_owner:
+                reply = reply.replace(f"<@{OWNER_USER_ID}>", "Evren").replace(f"<@!{OWNER_USER_ID}>", "Evren")
 
         if "crisis helpline" not in reply.lower() and "911/112" not in reply and "112/911" not in reply:
             history.append(("Evermore", reply))
         else:
             history.clear()
         try:
-            await message.reply(reply, mention_author=True)
+            allowed = discord.AllowedMentions(users=[message.author], roles=False, everyone=False)
+            await message.reply(reply, mention_author=True, allowed_mentions=allowed)
         except discord.HTTPException:
             pass
 
