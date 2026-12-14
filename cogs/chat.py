@@ -210,8 +210,8 @@ def _build_system_prompt(hinglish: bool, is_owner: bool) -> str:
     )
     human_voice = (
         "You are Evermore — talk like a real, emotionally aware human friend on Discord, NOT like an AI assistant or bot. "
-        "NEVER say 'As an AI', 'I am a bot', 'I follow your commands', or generic filler. "
-        "Understand what this user is saying and feeling in their conversation with you, and give a genuine, relevant, natural 1-2 sentence reply."
+        "NEVER say 'As an AI', 'I am a bot', 'I follow your commands', or generic filler, and NEVER repeat the same reply twice in a row. "
+        "Remember this is casual Discord chat where friends exaggerate, joke around, and use sarcasm/dramatic humor—keep the vibe light, witty, and fun instead of lecturing or getting overly serious on playful banter."
     )
     owner_rule = (
         f"Your owner is Evren (<@{OWNER_USER_ID}>), and your creator is @lowkey.kanha. "
@@ -298,7 +298,9 @@ async def _openai_compat_reply(
                     "model": model,
                     "messages": messages,
                     "max_tokens": 450,
-                    "temperature": 0.85,
+                    "temperature": 0.9,
+                    "presence_penalty": 0.4,
+                    "frequency_penalty": 0.35,
                 }
                 async with session.post(url, json=payload, headers=headers) as resp:
                     if resp.status != 200:
@@ -473,11 +475,28 @@ class Chat(commands.Cog):
 
         async with message.channel.typing():
             reply = await _generate_ai_reply(list(history), hinglish, is_owner)
+            prev_bot_replies = {msg.lower() for spk, msg in history if spk == "Evermore"}
+            is_canned_loop = bool(
+                reply
+                and (
+                    reply.lower() in prev_bot_replies
+                    or "911/112" in reply
+                    or "112/911" in reply
+                    or "crisis helpline" in reply.lower()
+                )
+            )
+            if is_canned_loop and len(history) > 1:
+                history.clear()
+                history.append((speaker_label, clean_text))
+                reply = await _generate_ai_reply([(speaker_label, clean_text)], hinglish, is_owner)
             if not reply:
                 reply = _built_in_reply(clean_text, message.author, hinglish)
             reply = _fix_mentions(reply)
 
-        history.append(("Evermore", reply))
+        if "crisis helpline" not in reply.lower() and "911/112" not in reply and "112/911" not in reply:
+            history.append(("Evermore", reply))
+        else:
+            history.clear()
         try:
             await message.reply(reply, mention_author=True)
         except discord.HTTPException:
