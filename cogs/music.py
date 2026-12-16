@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import random
 import shutil
+import sys
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -22,7 +23,7 @@ IDLE_TIMEOUT_SEC = 180
 EMPTY_VC_TIMEOUT_SEC = 60
 
 YDL_SEARCH_OPTS = {
-    "format": "bestaudio/best",
+    "format": "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
     "noplaylist": False,
     "extract_flat": "in_playlist",
     "default_search": "ytsearch",
@@ -30,15 +31,17 @@ YDL_SEARCH_OPTS = {
     "no_warnings": True,
     "skip_download": True,
     "source_address": "0.0.0.0",
+    "extractor_args": {"youtube": {"player_client": ["android", "tv", "web"]}},
 }
 
 YDL_STREAM_OPTS = {
-    "format": "bestaudio/best",
+    "format": "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
     "noplaylist": True,
     "quiet": True,
     "no_warnings": True,
     "skip_download": True,
     "source_address": "0.0.0.0",
+    "extractor_args": {"youtube": {"player_client": ["android", "tv", "web"]}},
 }
 
 
@@ -71,6 +74,7 @@ class Track:
     uploader: str = "Unknown"
     thumbnail: str | None = None
     stream_url: str | None = None
+    user_agent: str | None = None
 
 
 @dataclass
@@ -148,6 +152,8 @@ def _resolve_stream_sync(track: Track) -> Track:
             track.duration = info.get("duration") or track.duration
             track.thumbnail = info.get("thumbnail") or track.thumbnail
             track.uploader = (info.get("uploader") or info.get("channel") or track.uploader)[:60]
+            headers = info.get("http_headers") or {}
+            track.user_agent = headers.get("User-Agent")
     return track
 
 
@@ -337,6 +343,7 @@ class Music(commands.Cog):
         self.bot = bot
         self._states: dict[int, GuildMusicState] = {}
         self._ffmpeg_exe = _get_ffmpeg_exe()
+        print(f"[Music] ffmpeg={self._ffmpeg_exe} | opus_loaded={discord.opus.is_loaded()}")
 
     def _get_state(self, guild_id: int) -> GuildMusicState:
         if guild_id not in self._states:
@@ -449,12 +456,18 @@ class Music(commands.Cog):
             if state.idle_task and not state.idle_task.done():
                 state.idle_task.cancel()
 
+            before_opts = FFMPEG_BEFORE_OPTS
+            if next_track.user_agent:
+                safe_ua = next_track.user_agent.replace('"', "")
+                before_opts = f'{before_opts} -user_agent "{safe_ua}"'
+
             source = discord.PCMVolumeTransformer(
                 discord.FFmpegPCMAudio(
                     next_track.stream_url,
                     executable=self._ffmpeg_exe,
-                    before_options=FFMPEG_BEFORE_OPTS,
+                    before_options=before_opts,
                     options=FFMPEG_OPTS,
+                    stderr=sys.stderr,
                 ),
                 volume=state.volume,
             )
