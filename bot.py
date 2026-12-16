@@ -19,7 +19,7 @@ for _entry in list(_ROOT.iterdir()):
 sys.path.insert(0, str(_ROOT))
 
 # Ensure newly added music/voice dependencies are installed on hosts that don't auto-reinstall requirements.txt
-_REQUIRED_MODS = ("yt_dlp", "nacl")
+_REQUIRED_MODS = ("yt_dlp", "nacl", "davey")
 if any(importlib.util.find_spec(m) is None for m in _REQUIRED_MODS):
     req_file = _ROOT / "requirements.txt"
     if req_file.exists():
