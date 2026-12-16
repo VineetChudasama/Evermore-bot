@@ -33,8 +33,13 @@ BARE_ID_RE = re.compile(r"(?<![<@\d])(\d{17,20})(?!>)")
 AT_ID_RE = re.compile(r"(?<!<)@(\d{17,20})\b")
 
 
-def _fix_mentions(text: str) -> str:
-    """Ensure any Discord user IDs in the reply are formatted as <@ID>."""
+PLACEHOLDER_MENTION_RE = re.compile(r"<@!?USER_ID>|@USER_ID|\{USER_ID\}", re.IGNORECASE)
+
+
+def _fix_mentions(text: str, author_id: int | None = None) -> str:
+    """Ensure any Discord user IDs or placeholders in the reply are formatted as <@ID>."""
+    replacement = f"<@{author_id}>" if author_id else ""
+    text = PLACEHOLDER_MENTION_RE.sub(replacement, text).strip()
     text = AT_ID_RE.sub(r"<@\1>", text)
     return BARE_ID_RE.sub(r"<@\1>", text)
 
@@ -237,7 +242,7 @@ def _build_system_prompt(hinglish: bool, is_owner: bool) -> str:
     )
     return (
         f"{human_voice} {lang_rule} {owner_rule}{speaker_note} "
-        "To tag the person you are replying to, use their `<@USER_ID>` if needed, never bare digits, and NEVER ping Evren when replying to others. "
+        "You are already replying directly to the user via Discord reply—never output placeholder text like `<@USER_ID>` or bare digits, and NEVER ping Evren when replying to others. "
         "Never invent fake past events. Keep your reply to 1-2 short, punchy sentences."
     )
 
@@ -499,7 +504,7 @@ class Chat(commands.Cog):
                 reply = await _generate_ai_reply([(speaker_label, clean_text)], hinglish, is_owner)
             if not reply:
                 reply = _built_in_reply(clean_text, message.author, hinglish)
-            reply = _fix_mentions(reply)
+            reply = _fix_mentions(reply, author_id=message.author.id)
             if not is_owner:
                 reply = reply.replace(f"<@{OWNER_USER_ID}>", "Evren").replace(f"<@!{OWNER_USER_ID}>", "Evren")
 
