@@ -138,20 +138,59 @@ def _extract_sync(query: str, requester_id: int) -> list[Track]:
     return tracks
 
 
+def _clean_yt_error(exc: Exception) -> str:
+    """Strip ANSI color codes from yt-dlp exceptions for clean Discord display."""
+    import re
+    cleaned = re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).strip()
+    return cleaned[:180]
+
+
+def _apply_ydl_info(track: Track, info: dict) -> Track:
+    """Populate Track metadata and stream URL from a yt-dlp info dict."""
+    track.stream_url = info.get("url") or track.stream_url
+    track.title = (info.get("title") or track.title)[:120]
+    track.duration = info.get("duration") or track.duration
+    track.thumbnail = info.get("thumbnail") or track.thumbnail
+    track.uploader = (info.get("uploader") or info.get("channel") or track.uploader)[:60]
+    headers = info.get("http_headers") or {}
+    track.user_agent = headers.get("User-Agent")
+    return track
+
+
 def _resolve_stream_sync(track: Track) -> Track:
-    """Resolve direct high-bitrate audio stream URL for a track."""
+    """Resolve direct high-bitrate audio stream URL with DRM/client fallbacks."""
     if track.stream_url and "manifest" not in track.stream_url:
         return track
-    with yt_dlp.YoutubeDL(YDL_STREAM_OPTS) as ydl:
-        info = ydl.extract_info(track.webpage_url, download=False)
-        if info:
-            track.stream_url = info.get("url") or track.stream_url
-            track.title = (info.get("title") or track.title)[:120]
-            track.duration = info.get("duration") or track.duration
-            track.thumbnail = info.get("thumbnail") or track.thumbnail
-            track.uploader = (info.get("uploader") or info.get("channel") or track.uploader)[:60]
-            headers = info.get("http_headers") or {}
-            track.user_agent = headers.get("User-Agent")
+
+    client_attempts: list[dict] = [
+        YDL_STREAM_OPTS,
+        {**YDL_STREAM_OPTS, "extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+        {**YDL_STREAM_OPTS, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
+    ]
+
+    last_exc: Exception | None = None
+    for opts in client_attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(track.webpage_url, download=False)
+                if info and info.get("url"):
+                    return _apply_ydl_info(track, info)
+        except Exception as exc:
+            last_exc = exc
+
+    # Last-resort fallback: search SoundCloud by track title if YouTube is blocked/DRM on host IP
+    if track.title and ("youtube.com" in track.webpage_url or "youtu.be" in track.webpage_url):
+        try:
+            with yt_dlp.YoutubeDL(YDL_STREAM_OPTS) as ydl:
+                sc_info = ydl.extract_info(f"scsearch1:{track.title}", download=False)
+                entries = (sc_info or {}).get("entries") or []
+                if entries and entries[0] and entries[0].get("url"):
+                    return _apply_ydl_info(track, entries[0])
+        except Exception:
+            pass
+
+    if last_exc:
+        raise last_exc
     return track
 
 
@@ -439,7 +478,10 @@ class Music(commands.Cog):
             except Exception as exc:
                 if state.text_channel:
                     try:
-                        await state.text_channel.send(f"⚠️ Skipped **{next_track.title}** (`{exc}`).", delete_after=8)
+                        await state.text_channel.send(
+                            f"⚠️ Skipped **{next_track.title}** (`{_clean_yt_error(exc)}`).",
+                            delete_after=8,
+                        )
                     except discord.HTTPException:
                         pass
                 state.current = None

@@ -23,6 +23,8 @@ HINGLISH_WORDS = {
     "koi", "sab", "bohot", "bahut", "thoda", "zyada", "kaam", "chill", "scene",
     "bhaii", "yaarr", "krna", "karna", "hoga", "hogi", "hogaya", "hua", "hui",
     "kaiseho", "kkrh", "hru", "aur", "phir", "fir", "bas", "vibe", "oye", "abe",
+    "bhondu", "mithi", "meethi", "baate", "baatein", "bolna", "dost", "yaara",
+    "masti", "gaana", "matlab", "samjha", "samjhi", "haanji", "bilkul", "saale",
 }
 
 
@@ -203,17 +205,18 @@ def _built_in_reply(text: str, user: discord.abc.User, hinglish: bool) -> str:
 
 def _build_system_prompt(hinglish: bool, is_owner: bool) -> str:
     lang_rule = (
-        "Reply in natural, casual Hinglish (mix Hindi and everyday English words freely so the sentence makes clear, natural sense—like real Indian Discord friends, e.g. 'arre haan bro, scene chill hai', 'serious mat le yaar'). "
-        "Whenever a word doesn't translate cleanly into Hinglish, just keep the English word naturally. "
-        "NEVER use Bengali or other unrelated languages, and NEVER translate the user's sentence word-for-word."
+        "Reply in clean, natural, grammatically proper Hinglish (mix everyday Hindi and English words smoothly so every sentence makes clear, complete sense—like real Indian friends on Discord, e.g. 'arre bhai, kya scene hai?', 'chill kar yaar, itna serious mat ho'). "
+        "Whenever a word or idea sounds awkward in Hindi, just use the normal English word naturally. "
+        "NEVER invent fake words or weird mashups (like 'off-hesitation' or 'hamari ban me nahi'), NEVER misread or twist words, NEVER translate idioms word-for-word, and NEVER use Bengali or unrelated languages."
         if hinglish
-        else "Reply in natural, casual, sensible English like a real friend on Discord."
+        else "Reply in clean, natural, grammatically proper casual English like a real friend on Discord."
     )
     human_voice = (
-        "You are Evermore — talk like a real, emotionally aware human friend on Discord, NOT like an AI assistant or bot. "
-        "Always give sensible, logical replies that directly make sense for what the user actually said. "
+        "You are Evermore — talk like a sharp, witty, emotionally aware human friend on Discord, NOT like an AI or a broken translator. "
+        "Every reply MUST be well-framed, meaningful, and directly relevant to what the user just said. "
+        "Understand slang, teasing nicknames (e.g. 'bhondu'), memes, and famous song lyrics (e.g. 'Soldier soldier mithi baate bol kar')—react naturally to the vibe or joke instead of taking them literally or giving nonsensical replies. "
         "NEVER say 'As an AI', 'I am a bot', 'I follow your commands', or generic filler, and NEVER repeat the same reply twice in a row. "
-        "Remember this is casual Discord chat where friends exaggerate, joke around, and use sarcasm/dramatic humor—keep the vibe light, witty, and fun instead of lecturing or getting overly serious on playful banter."
+        "Remember this is casual Discord chat where friends exaggerate, joke around, and use sarcasm/dramatic humor—keep the vibe light, witty, and fun instead of lecturing or getting overly serious."
     )
     owner_rule = (
         "Your owner is Evren, and your creator is @lowkey.kanha. "
@@ -250,7 +253,7 @@ async def _gemini_reply(
     convo = "\n".join(f"{speaker}: {msg}" for speaker, msg in history)
     payload = {
         "contents": [{"parts": [{"text": f"{system_prompt}\n\nCurrent message:\n{convo}\nEvermore:"}]}],
-        "generationConfig": {"maxOutputTokens": 220, "temperature": 0.9},
+        "generationConfig": {"maxOutputTokens": 220, "temperature": 0.75},
         "safetySettings": [
             {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"},
             {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_ONLY_HIGH"},
@@ -303,9 +306,9 @@ async def _openai_compat_reply(
                     "model": model,
                     "messages": messages,
                     "max_tokens": 450,
-                    "temperature": 0.9,
-                    "presence_penalty": 0.4,
-                    "frequency_penalty": 0.35,
+                    "temperature": 0.7,
+                    "presence_penalty": 0.15,
+                    "frequency_penalty": 0.15,
                 }
                 async with session.post(url, json=payload, headers=headers) as resp:
                     if resp.status != 200:
