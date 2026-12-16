@@ -5,11 +5,14 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from utils.db import (
+    add_temp_vc_hub,
+    clear_temp_vc_hubs,
     delete_temp_vc,
     get_guild_settings,
     get_temp_vc,
+    get_temp_vc_hubs,
+    remove_temp_vc_hub,
     save_temp_vc,
-    update_guild_setting,
     update_temp_vc_owner,
 )
 from utils.helpers import check_mod_access, check_prefix_mod_access, make_embed, pad_lines
@@ -630,8 +633,7 @@ class Voice(commands.Cog):
         if channel.id in self._evermore_created:
             return
 
-        settings = await get_guild_settings(channel.guild.id)
-        if settings.get("temp_vc_channel_id") == channel.id:
+        if channel.id in await get_temp_vc_hubs(channel.guild.id):
             return
 
         owner: discord.Member | discord.User | None = None
@@ -695,8 +697,8 @@ class Voice(commands.Cog):
 
         # Join-to-Create trigger & grant VC chat access to members inside any VC
         if after.channel and isinstance(after.channel, discord.VoiceChannel) and after.channel != before.channel:
-            settings = await get_guild_settings(member.guild.id)
-            if settings.get("temp_vc_channel_id") == after.channel.id:
+            hub_ids = await get_temp_vc_hubs(member.guild.id)
+            if after.channel.id in hub_ids:
                 if member.id not in self._creating_users:
                     self._creating_users.add(member.id)
                     try:
@@ -742,23 +744,81 @@ class Voice(commands.Cog):
             else:
                 await _grant_in_vc_chat(after.channel, member)
 
-    @app_commands.command(name="setup_tempvc", description="Set the 'Create your VC' voice channel (omit to disable).")
-    @app_commands.describe(channel="Voice channel that creates a new VC when joined (omit to disable)")
+    @staticmethod
+    def _format_hub_list(guild: discord.Guild, hub_ids: list[int]) -> str:
+        if not hub_ids:
+            return "*None configured.*"
+        lines = []
+        for cid in hub_ids:
+            ch = guild.get_channel(cid)
+            lines.append(f"• {ch.mention if ch else f'<#{cid}>'}")
+        return "\n".join(lines)
+
+    @app_commands.command(name="setup_tempvc", description="Add, remove, list, or clear 'Create your VC' voice channels.")
+    @app_commands.describe(
+        channel="Voice channel to add or remove as a Join-to-Create hub",
+        action="Action to perform (defaults to Add when a channel is provided, or List when omitted)",
+    )
+    @app_commands.choices(action=[
+        app_commands.Choice(name="Add Channel", value="add"),
+        app_commands.Choice(name="Remove Channel", value="remove"),
+        app_commands.Choice(name="List Channels", value="list"),
+        app_commands.Choice(name="Clear All", value="clear"),
+    ])
     @app_commands.guild_only()
     async def setup_tempvc(
         self,
         interaction: discord.Interaction,
         channel: discord.VoiceChannel | None = None,
+        action: app_commands.Choice[str] | None = None,
     ) -> None:
         if not await check_mod_access(interaction) or not interaction.guild:
             return
-        await update_guild_setting(interaction.guild.id, "temp_vc_channel_id", channel.id if channel else None)
-        desc = (
-            f"Joining {channel.mention} will now automatically create a personal VC with the control panel!"
-            if channel
-            else "Evermore Join-to-Create Temp VC has been disabled (panels still post on newly created VCs)."
+        act = action.value if action else ("add" if channel else "list")
+
+        if act == "clear":
+            await clear_temp_vc_hubs(interaction.guild.id)
+            embed = make_embed(
+                "🎙️ Temp VC Hubs Cleared",
+                "All Join-to-Create Temp VC channels have been removed (panels still post on newly created VCs).",
+                discord.Color.orange(),
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        if act == "remove":
+            if not channel:
+                await interaction.response.send_message("Please select a voice channel to remove.", ephemeral=True)
+                return
+            await remove_temp_vc_hub(interaction.guild.id, channel.id)
+            hubs = await get_temp_vc_hubs(interaction.guild.id)
+            embed = make_embed(
+                "🎙️ Temp VC Hub Removed",
+                f"Removed {channel.mention}.\n\n**Active Temp VC Hubs:**\n{self._format_hub_list(interaction.guild, hubs)}",
+                discord.Color.orange(),
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        if act == "add" and channel:
+            await add_temp_vc_hub(interaction.guild.id, channel.id)
+            hubs = await get_temp_vc_hubs(interaction.guild.id)
+            embed = make_embed(
+                "🎙️ Temp VC Hub Added",
+                f"Joining {channel.mention} will now create a personal VC with the control panel!\n\n"
+                f"**Active Temp VC Hubs ({len(hubs)}):**\n{self._format_hub_list(interaction.guild, hubs)}",
+                discord.Color.green(),
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        hubs = await get_temp_vc_hubs(interaction.guild.id)
+        embed = make_embed(
+            "🎙️ Temp VC Hubs",
+            f"**Active Temp VC Hubs ({len(hubs)}):**\n{self._format_hub_list(interaction.guild, hubs)}\n\n"
+            "Use `/setup_tempvc channel:<vc>` to add more channels, or `action:Remove Channel` / `action:Clear All`.",
+            discord.Color.blurple(),
         )
-        embed = make_embed("🎙️ Temp VC Updated", desc, discord.Color.green() if channel else discord.Color.orange())
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @commands.command(name="setup_tempvc", aliases=["setuptempvc"])
@@ -767,16 +827,47 @@ class Voice(commands.Cog):
         self,
         ctx: commands.Context,
         channel: discord.VoiceChannel | None = None,
+        mode: str | None = None,
     ) -> None:
         if not await check_prefix_mod_access(ctx) or not ctx.guild:
             return
-        await update_guild_setting(ctx.guild.id, "temp_vc_channel_id", channel.id if channel else None)
-        desc = (
-            f"Joining {channel.mention} will now automatically create a personal VC with the control panel!"
-            if channel
-            else "Evermore Join-to-Create Temp VC has been disabled."
-        )
-        await ctx.reply(embed=make_embed("🎙️ Temp VC Updated", desc, discord.Color.green()), mention_author=False)
+        if channel is None and mode is None:
+            # Check if user typed `.setup_tempvc clear`
+            raw_parts = ctx.message.content.split()
+            if len(raw_parts) > 1 and raw_parts[1].lower() in ("clear", "reset", "off"):
+                await clear_temp_vc_hubs(ctx.guild.id)
+                await ctx.reply(
+                    embed=make_embed("🎙️ Temp VC Hubs Cleared", "All Join-to-Create Temp VC channels have been cleared.", discord.Color.orange()),
+                    mention_author=False,
+                )
+                return
+            hubs = await get_temp_vc_hubs(ctx.guild.id)
+            await ctx.reply(
+                embed=make_embed(
+                    "🎙️ Temp VC Hubs",
+                    f"**Active Temp VC Hubs ({len(hubs)}):**\n{self._format_hub_list(ctx.guild, hubs)}\n\n"
+                    "Use `.setup_tempvc <#vc>` to add/toggle a hub, or `.setup_tempvc clear` to remove all.",
+                    discord.Color.blurple(),
+                ),
+                mention_author=False,
+            )
+            return
+
+        if channel:
+            hubs = await get_temp_vc_hubs(ctx.guild.id)
+            if channel.id in hubs or (mode and mode.lower() in ("remove", "del", "delete")):
+                await remove_temp_vc_hub(ctx.guild.id, channel.id)
+                hubs = await get_temp_vc_hubs(ctx.guild.id)
+                desc = f"Removed {channel.mention}.\n\n**Active Temp VC Hubs ({len(hubs)}):**\n{self._format_hub_list(ctx.guild, hubs)}"
+                color = discord.Color.orange()
+                title = "🎙️ Temp VC Hub Removed"
+            else:
+                await add_temp_vc_hub(ctx.guild.id, channel.id)
+                hubs = await get_temp_vc_hubs(ctx.guild.id)
+                desc = f"Added {channel.mention}!\n\n**Active Temp VC Hubs ({len(hubs)}):**\n{self._format_hub_list(ctx.guild, hubs)}"
+                color = discord.Color.green()
+                title = "🎙️ Temp VC Hub Added"
+            await ctx.reply(embed=make_embed(title, desc, color), mention_author=False)
 
     @staticmethod
     def _has_demo_role(member: discord.Member) -> bool:

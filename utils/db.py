@@ -168,6 +168,15 @@ async def init_db() -> None:
         )
         await db.execute(
             """
+            CREATE TABLE IF NOT EXISTS temp_vc_hubs (
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, channel_id)
+            )
+            """
+        )
+        await db.execute(
+            """
             CREATE TABLE IF NOT EXISTS member_invites (
                 guild_id INTEGER NOT NULL,
                 member_id INTEGER NOT NULL,
@@ -576,6 +585,56 @@ async def delete_temp_vc(channel_id: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM temp_vcs WHERE channel_id = ?", (channel_id,))
         await db.commit()
+
+
+async def add_temp_vc_hub(guild_id: int, channel_id: int) -> None:
+    """Register a Join-to-Create Temp VC hub channel for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO temp_vc_hubs (guild_id, channel_id) VALUES (?, ?)",
+            (guild_id, channel_id),
+        )
+        await db.commit()
+
+
+async def remove_temp_vc_hub(guild_id: int, channel_id: int) -> None:
+    """Remove a Join-to-Create Temp VC hub channel for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "DELETE FROM temp_vc_hubs WHERE guild_id = ? AND channel_id = ?",
+            (guild_id, channel_id),
+        )
+        await db.execute(
+            "UPDATE guild_settings SET temp_vc_channel_id = NULL WHERE guild_id = ? AND temp_vc_channel_id = ?",
+            (guild_id, channel_id),
+        )
+        await db.commit()
+
+
+async def clear_temp_vc_hubs(guild_id: int) -> None:
+    """Remove all Join-to-Create Temp VC hub channels for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM temp_vc_hubs WHERE guild_id = ?", (guild_id,))
+        await db.execute("UPDATE guild_settings SET temp_vc_channel_id = NULL WHERE guild_id = ?", (guild_id,))
+        await db.commit()
+
+
+async def get_temp_vc_hubs(guild_id: int) -> list[int]:
+    """Return all configured Join-to-Create Temp VC hub channel IDs for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT channel_id FROM temp_vc_hubs WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            hubs = [row[0] for row in await cursor.fetchall()]
+        async with db.execute(
+            "SELECT temp_vc_channel_id FROM guild_settings WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row and row[0] and row[0] not in hubs:
+                hubs.append(row[0])
+        return hubs
 
 
 async def save_member_invite(
