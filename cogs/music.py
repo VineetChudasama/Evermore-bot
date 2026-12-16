@@ -4,11 +4,13 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 import os
+import queue
 import random
 import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import discord
@@ -23,8 +25,7 @@ except ImportError:
     imageio_ffmpeg = None  # type: ignore[assignment]
 
 FFMPEG_BEFORE_OPTS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
-FFMPEG_OPTS = "-vn"
-IDLE_TIMEOUT_SEC = 180
+FFMPEG_OPTS = "-vn -threads 1 -af aresample=async=1:first_pts=0"
 EMPTY_VC_TIMEOUT_SEC = 60
 
 YDL_SEARCH_OPTS = {
@@ -77,6 +78,66 @@ def _ensure_opus_loaded() -> bool:
     return discord.opus.is_loaded()
 
 
+class BufferedAudioSource(discord.AudioSource):
+    """Pre-buffer PCM frames in a background thread to prevent glitches and speed-up/slow-down."""
+
+    def __init__(self, inner: discord.AudioSource, max_frames: int = 125) -> None:
+        self._inner = inner
+        self._q: queue.Queue[bytes] = queue.Queue(maxsize=max_frames)
+        self._stop = threading.Event()
+        self._eof = threading.Event()
+        self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._thread.start()
+
+    def _reader_loop(self) -> None:
+        try:
+            while not self._stop.is_set():
+                frame = self._inner.read()
+                if not frame:
+                    break
+                while not self._stop.is_set():
+                    try:
+                        self._q.put(frame, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception:
+            pass
+        finally:
+            self._eof.set()
+            try:
+                self._q.put_nowait(b"")
+            except queue.Full:
+                pass
+
+    def prime(self, min_frames: int = 20, timeout: float = 0.5) -> None:
+        """Wait briefly for initial frames to buffer before starting playback."""
+        deadline = time.monotonic() + timeout
+        while not self._eof.is_set() and self._q.qsize() < min_frames and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def read(self) -> bytes:
+        if self._stop.is_set():
+            return b""
+        try:
+            frame = self._q.get(timeout=1.5)
+        except queue.Empty:
+            return b""
+        return frame
+
+    def is_opus(self) -> bool:
+        return False
+
+    def cleanup(self) -> None:
+        self._stop.set()
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        self._inner.cleanup()
+
+
 def _format_duration(seconds: int | float | None) -> str:
     if not seconds or seconds <= 0:
         return "Live"
@@ -111,7 +172,6 @@ class GuildMusicState:
     panel_message: discord.Message | None = None
     text_channel: discord.abc.Messageable | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    idle_task: asyncio.Task | None = None
     empty_task: asyncio.Task | None = None
     prefetch_task: asyncio.Task | None = None
 
@@ -285,7 +345,7 @@ def _build_player_embed(state: GuildMusicState, vc: discord.VoiceClient | None) 
     )
     if track.thumbnail:
         embed.set_thumbnail(url=track.thumbnail)
-    embed.set_footer(text="Use the buttons below to control playback • Auto-leaves after 3m idle")
+    embed.set_footer(text="Use the buttons below to control playback • Auto-leaves after 1m when VC is empty")
     return embed
 
 
@@ -468,8 +528,6 @@ class Music(commands.Cog):
     async def _cleanup_guild(self, guild_id: int, vc: discord.VoiceClient | None = None) -> None:
         state = self._states.get(guild_id)
         if state:
-            if state.idle_task and not state.idle_task.done():
-                state.idle_task.cancel()
             if state.empty_task and not state.empty_task.done():
                 state.empty_task.cancel()
             if state.prefetch_task and not state.prefetch_task.done():
@@ -488,20 +546,6 @@ class Music(commands.Cog):
                 await vc.disconnect(force=True)
             except discord.HTTPException:
                 pass
-
-    def _schedule_idle_disconnect(self, guild_id: int) -> None:
-        state = self._get_state(guild_id)
-        if state.idle_task and not state.idle_task.done():
-            state.idle_task.cancel()
-
-        async def _wait_and_leave() -> None:
-            await asyncio.sleep(IDLE_TIMEOUT_SEC)
-            guild = self.bot.get_guild(guild_id)
-            vc = guild.voice_client if guild else None
-            if isinstance(vc, discord.VoiceClient) and not vc.is_playing() and not vc.is_paused():
-                await self._cleanup_guild(guild_id, vc)
-
-        state.idle_task = asyncio.create_task(_wait_and_leave())
 
     async def _prefetch_next(self, state: GuildMusicState) -> None:
         if not state.queue:
@@ -533,7 +577,6 @@ class Music(commands.Cog):
                 if not state.queue:
                     state.current = None
                     await self._update_panel(state, vc)
-                    self._schedule_idle_disconnect(guild_id)
                     return
                 next_track = state.queue.popleft()
 
@@ -557,8 +600,6 @@ class Music(commands.Cog):
                 return
 
             state.current = next_track
-            if state.idle_task and not state.idle_task.done():
-                state.idle_task.cancel()
 
             audio_target = next_track.local_path or next_track.stream_url
             if next_track.local_path:
@@ -574,16 +615,16 @@ class Music(commands.Cog):
 
             try:
                 _ensure_opus_loaded()
-                source = discord.PCMVolumeTransformer(
-                    discord.FFmpegPCMAudio(
-                        audio_target,
-                        executable=self._ffmpeg_exe,
-                        before_options=before_opts,
-                        options=FFMPEG_OPTS,
-                        stderr=stderr_file,
-                    ),
-                    volume=state.volume,
+                raw_source = discord.FFmpegPCMAudio(
+                    audio_target,
+                    executable=self._ffmpeg_exe,
+                    before_options=before_opts,
+                    options=FFMPEG_OPTS,
+                    stderr=stderr_file,
                 )
+                buffered_source = BufferedAudioSource(raw_source)
+                await asyncio.to_thread(buffered_source.prime)
+                source = discord.PCMVolumeTransformer(buffered_source, volume=state.volume)
             except Exception as exc:
                 stderr_file.close()
                 _cleanup_local_file(next_track.local_path)
