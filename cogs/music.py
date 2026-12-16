@@ -31,7 +31,6 @@ YDL_SEARCH_OPTS = {
     "no_warnings": True,
     "skip_download": True,
     "source_address": "0.0.0.0",
-    "extractor_args": {"youtube": {"player_client": ["android", "tv", "web"]}},
 }
 
 YDL_STREAM_OPTS = {
@@ -41,7 +40,6 @@ YDL_STREAM_OPTS = {
     "no_warnings": True,
     "skip_download": True,
     "source_address": "0.0.0.0",
-    "extractor_args": {"youtube": {"player_client": ["android", "tv", "web"]}},
 }
 
 
