@@ -25,7 +25,7 @@ except ImportError:
     imageio_ffmpeg = None  # type: ignore[assignment]
 
 FFMPEG_BEFORE_OPTS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
-FFMPEG_OPTS = "-vn -threads 1 -af aresample=async=1:first_pts=0"
+FFMPEG_OPTS = "-vn -threads 1"
 EMPTY_VC_TIMEOUT_SEC = 60
 
 YDL_SEARCH_OPTS = {
@@ -97,7 +97,7 @@ class BufferedAudioSource(discord.AudioSource):
                     break
                 while not self._stop.is_set():
                     try:
-                        self._q.put(frame, timeout=0.1)
+                        self._q.put(frame, timeout=0.25)
                         break
                     except queue.Full:
                         continue
@@ -114,7 +114,7 @@ class BufferedAudioSource(discord.AudioSource):
         """Wait briefly for initial frames to buffer before starting playback."""
         deadline = time.monotonic() + timeout
         while not self._eof.is_set() and self._q.qsize() < min_frames and time.monotonic() < deadline:
-            time.sleep(0.02)
+            time.sleep(0.05)
 
     def read(self) -> bytes:
         if self._stop.is_set():
@@ -126,7 +126,7 @@ class BufferedAudioSource(discord.AudioSource):
         return frame
 
     def is_opus(self) -> bool:
-        return False
+        return self._inner.is_opus()
 
     def cleanup(self) -> None:
         self._stop.set()
@@ -167,7 +167,7 @@ class GuildMusicState:
     guild_id: int
     queue: deque[Track] = field(default_factory=deque)
     current: Track | None = None
-    volume: float = 0.8
+    volume: float = 1.0
     loop_mode: str = "off"  # "off" | "track" | "queue"
     panel_message: discord.Message | None = None
     text_channel: discord.abc.Messageable | None = None
@@ -615,16 +615,34 @@ class Music(commands.Cog):
 
             try:
                 _ensure_opus_loaded()
-                raw_source = discord.FFmpegPCMAudio(
-                    audio_target,
-                    executable=self._ffmpeg_exe,
-                    before_options=before_opts,
-                    options=FFMPEG_OPTS,
-                    stderr=stderr_file,
+                use_opus_copy = (
+                    abs(state.volume - 1.0) < 0.01
+                    and next_track.local_path is not None
+                    and next_track.local_path.lower().endswith(".webm")
                 )
-                buffered_source = BufferedAudioSource(raw_source)
-                await asyncio.to_thread(buffered_source.prime)
-                source = discord.PCMVolumeTransformer(buffered_source, volume=state.volume)
+                if use_opus_copy:
+                    raw_source: discord.AudioSource = discord.FFmpegOpusAudio(
+                        audio_target,
+                        codec="copy",
+                        executable=self._ffmpeg_exe,
+                        before_options=before_opts,
+                        options="-vn",
+                        stderr=stderr_file,
+                    )
+                    buffered_source = BufferedAudioSource(raw_source)
+                    await asyncio.to_thread(buffered_source.prime)
+                    source: discord.AudioSource = buffered_source
+                else:
+                    raw_source = discord.FFmpegPCMAudio(
+                        audio_target,
+                        executable=self._ffmpeg_exe,
+                        before_options=before_opts,
+                        options=FFMPEG_OPTS,
+                        stderr=stderr_file,
+                    )
+                    buffered_source = BufferedAudioSource(raw_source)
+                    await asyncio.to_thread(buffered_source.prime)
+                    source = discord.PCMVolumeTransformer(buffered_source, volume=state.volume)
             except Exception as exc:
                 stderr_file.close()
                 _cleanup_local_file(next_track.local_path)
