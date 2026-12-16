@@ -656,24 +656,18 @@ class Music(commands.Cog):
 
             try:
                 opus_ok = _ensure_opus_loaded()
-                use_opus_copy = (
-                    abs(state.volume - 1.0) < 0.01
-                    and next_track.local_path is not None
-                    and next_track.local_path.lower().endswith(".webm")
-                )
-                if use_opus_copy:
-                    raw_source: discord.AudioSource = discord.FFmpegOpusAudio(
+                if opus_ok:
+                    raw_source: discord.AudioSource = discord.FFmpegPCMAudio(
                         audio_target,
-                        codec="copy",
                         executable=self._ffmpeg_exe,
                         before_options=before_opts,
-                        options="-vn",
+                        options=FFMPEG_OPTS,
                         stderr=stderr_file,
                     )
                     buffered_source = BufferedAudioSource(raw_source)
                     await asyncio.to_thread(buffered_source.prime)
-                    source: discord.AudioSource = buffered_source
-                elif abs(state.volume - 1.0) < 0.01 or not opus_ok:
+                    source: discord.AudioSource = discord.PCMVolumeTransformer(buffered_source, volume=state.volume)
+                else:
                     opus_opts = "-vn -threads 1"
                     if abs(state.volume - 1.0) >= 0.01:
                         opus_opts = f"{opus_opts} -af volume={state.volume}"
@@ -688,17 +682,6 @@ class Music(commands.Cog):
                     buffered_source = BufferedAudioSource(raw_source)
                     await asyncio.to_thread(buffered_source.prime)
                     source = buffered_source
-                else:
-                    raw_source = discord.FFmpegPCMAudio(
-                        audio_target,
-                        executable=self._ffmpeg_exe,
-                        before_options=before_opts,
-                        options=FFMPEG_OPTS,
-                        stderr=stderr_file,
-                    )
-                    buffered_source = BufferedAudioSource(raw_source)
-                    await asyncio.to_thread(buffered_source.prime)
-                    source = discord.PCMVolumeTransformer(buffered_source, volume=state.volume)
             except Exception as exc:
                 stderr_file.close()
                 _cleanup_local_file(next_track.local_path)
