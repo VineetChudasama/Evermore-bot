@@ -17,6 +17,7 @@ CATEGORY_META = {
     "Community": ("🎁", "Community", "Giveaways & server role directory", discord.Color.magenta()),
     "Chat": ("💬", "Chat", "English & Hinglish conversation settings", discord.Color.green()),
     "Voice": ("🎙️", "Temp VC", "Custom VC panel & Join-to-Create", discord.Color.teal()),
+    "Music": ("🎵", "Music", "High-quality VC music player & queue", discord.Color.purple()),
 }
 
 

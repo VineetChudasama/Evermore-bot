@@ -35,6 +35,7 @@ COGS = [
     "cogs.community",
     "cogs.chat",
     "cogs.voice",
+    "cogs.music",
 ]
 
 

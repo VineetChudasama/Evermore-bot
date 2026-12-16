@@ -1,0 +1,850 @@
+"""High-quality VC music player with fast queuing, pre-fetching, and interactive controls."""
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+import random
+import shutil
+import discord
+from discord import app_commands
+from discord.ext import commands
+import yt_dlp
+from utils.helpers import make_embed, pad_lines
+
+try:
+    import imageio_ffmpeg
+except ImportError:
+    imageio_ffmpeg = None  # type: ignore[assignment]
+
+FFMPEG_BEFORE_OPTS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
+FFMPEG_OPTS = "-vn"
+IDLE_TIMEOUT_SEC = 180
+
+YDL_SEARCH_OPTS = {
+    "format": "bestaudio/best",
+    "noplaylist": False,
+    "extract_flat": "in_playlist",
+    "default_search": "ytsearch",
+    "quiet": True,
+    "no_warnings": True,
+    "skip_download": True,
+    "source_address": "0.0.0.0",
+}
+
+YDL_STREAM_OPTS = {
+    "format": "bestaudio/best",
+    "noplaylist": True,
+    "quiet": True,
+    "no_warnings": True,
+    "skip_download": True,
+    "source_address": "0.0.0.0",
+}
+
+
+def _get_ffmpeg_exe() -> str:
+    """Return system ffmpeg or bundled imageio-ffmpeg binary."""
+    if sys_ff := shutil.which("ffmpeg"):
+        return sys_ff
+    if imageio_ffmpeg is not None:
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    return "ffmpeg"
+
+
+def _format_duration(seconds: int | float | None) -> str:
+    if not seconds or seconds <= 0:
+        return "Live"
+    total = int(seconds)
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs:
+        return f"{hrs}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+@dataclass
+class Track:
+    title: str
+    webpage_url: str
+    requester_id: int
+    duration: int | None = None
+    uploader: str = "Unknown"
+    thumbnail: str | None = None
+    stream_url: str | None = None
+
+
+@dataclass
+class GuildMusicState:
+    guild_id: int
+    queue: deque[Track] = field(default_factory=deque)
+    current: Track | None = None
+    volume: float = 0.8
+    loop_mode: str = "off"  # "off" | "track" | "queue"
+    panel_message: discord.Message | None = None
+    text_channel: discord.abc.Messageable | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    idle_task: asyncio.Task | None = None
+    prefetch_task: asyncio.Task | None = None
+
+
+def _extract_sync(query: str, requester_id: int) -> list[Track]:
+    """Extract track(s) quickly using yt-dlp (flat for playlists)."""
+    is_url = query.startswith(("http://", "https://"))
+    search_query = query if is_url else f"ytsearch1:{query}"
+    tracks: list[Track] = []
+    with yt_dlp.YoutubeDL(YDL_SEARCH_OPTS) as ydl:
+        info = ydl.extract_info(search_query, download=False)
+        if not info:
+            return []
+        entries = info.get("entries")
+        if entries is not None:
+            for entry in entries:
+                if not entry:
+                    continue
+                url = entry.get("webpage_url") or entry.get("url")
+                if not url:
+                    continue
+                if not str(url).startswith("http"):
+                    url = f"https://www.youtube.com/watch?v={url}"
+                thumbs = entry.get("thumbnails") or []
+                thumb = entry.get("thumbnail") or (thumbs[-1].get("url") if thumbs else None)
+                tracks.append(
+                    Track(
+                        title=(entry.get("title") or "Unknown Track")[:120],
+                        webpage_url=url,
+                        requester_id=requester_id,
+                        duration=entry.get("duration"),
+                        uploader=(entry.get("uploader") or entry.get("channel") or "YouTube")[:60],
+                        thumbnail=thumb,
+                        stream_url=entry.get("url") if "acodec" in entry and entry.get("url", "").startswith("http") else None,
+                    )
+                )
+        else:
+            url = info.get("webpage_url") or info.get("original_url") or query
+            tracks.append(
+                Track(
+                    title=(info.get("title") or "Unknown Track")[:120],
+                    webpage_url=url,
+                    requester_id=requester_id,
+                    duration=info.get("duration"),
+                    uploader=(info.get("uploader") or info.get("channel") or "YouTube")[:60],
+                    thumbnail=info.get("thumbnail"),
+                    stream_url=info.get("url"),
+                )
+            )
+    return tracks
+
+
+def _resolve_stream_sync(track: Track) -> Track:
+    """Resolve direct high-bitrate audio stream URL for a track."""
+    if track.stream_url and "manifest" not in track.stream_url:
+        return track
+    with yt_dlp.YoutubeDL(YDL_STREAM_OPTS) as ydl:
+        info = ydl.extract_info(track.webpage_url, download=False)
+        if info:
+            track.stream_url = info.get("url") or track.stream_url
+            track.title = (info.get("title") or track.title)[:120]
+            track.duration = info.get("duration") or track.duration
+            track.thumbnail = info.get("thumbnail") or track.thumbnail
+            track.uploader = (info.get("uploader") or info.get("channel") or track.uploader)[:60]
+    return track
+
+
+def _build_player_embed(state: GuildMusicState, vc: discord.VoiceClient | None) -> discord.Embed:
+    """Build the interactive Now Playing embed."""
+    track = state.current
+    if not track:
+        return make_embed(
+            "🎵  Evermore Music Player",
+            "Nothing is currently playing. Use `/play` or click **➕ Add Song** below!",
+            discord.Color.blurple(),
+        )
+
+    is_paused = bool(vc and vc.is_paused())
+    status_badge = "⏸️ **Paused**" if is_paused else "▶️ **Playing**"
+    loop_labels = {"off": "Off", "track": "🔂 Track", "queue": "🔁 Queue"}
+    up_next = f"`{state.queue[0].title[:55]}`" if state.queue else "*Queue is empty*"
+
+    embed = make_embed(
+        "🎵  Now Playing",
+        pad_lines(
+            f"**[{track.title}]({track.webpage_url})**",
+            f"🎤 **Artist:** {track.uploader}   •   ⏱️ **Duration:** `{_format_duration(track.duration)}`",
+            f"{status_badge}   •   🔊 **Volume:** `{int(state.volume * 100)}%`   •   🔁 **Loop:** `{loop_labels.get(state.loop_mode, 'Off')}`",
+            f"🙋 **Requested by:** <@{track.requester_id}>   •   📜 **Queue:** `{len(state.queue)}`",
+            f"⏭️ **Up Next:** {up_next}",
+        ),
+        discord.Color.gold() if is_paused else discord.Color.teal(),
+    )
+    if track.thumbnail:
+        embed.set_thumbnail(url=track.thumbnail)
+    embed.set_footer(text="Use the buttons below to control playback • Auto-leaves after 3m idle")
+    return embed
+
+
+class AddSongModal(discord.ui.Modal, title="Add Song to Queue"):
+    query = discord.ui.TextInput(label="Song Name or URL", placeholder="e.g. Blinding Lights or YouTube/SoundCloud link", max_length=200)
+
+    def __init__(self, cog: "Music") -> None:
+        super().__init__()
+        self.cog = cog
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.cog._handle_play_interaction(interaction, self.query.value.strip())
+
+
+class MusicPlayerView(discord.ui.View):
+    """Interactive VC music player controls."""
+
+    def __init__(self, cog: "Music", guild_id: int) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.guild_id = guild_id
+
+    async def _check_same_vc(self, interaction: discord.Interaction) -> discord.VoiceClient | None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return None
+        vc = interaction.guild.voice_client
+        if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+            await interaction.response.send_message("I am not connected to a voice channel.", ephemeral=True)
+            return None
+        if not interaction.user.voice or interaction.user.voice.channel != vc.channel:
+            await interaction.response.send_message(
+                f"Join {vc.channel.mention} to control the music player.",
+                ephemeral=True,
+            )
+            return None
+        return vc
+
+    @discord.ui.button(emoji="⏯️", label="Pause / Play", style=discord.ButtonStyle.primary, custom_id="evermore_music_toggle", row=0)
+    async def btn_toggle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._check_same_vc(interaction)
+        if not vc:
+            return
+        if vc.is_paused():
+            vc.resume()
+            msg = "▶️ Resumed playback."
+        elif vc.is_playing():
+            vc.pause()
+            msg = "⏸️ Paused playback."
+        else:
+            await interaction.response.send_message("Nothing is currently playing.", ephemeral=True)
+            return
+        state = self.cog._get_state(self.guild_id)
+        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
+        await interaction.followup.send(msg, ephemeral=True)
+
+    @discord.ui.button(emoji="⏭️", label="Skip", style=discord.ButtonStyle.secondary, custom_id="evermore_music_skip", row=0)
+    async def btn_skip(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._check_same_vc(interaction)
+        if not vc:
+            return
+        state = self.cog._get_state(self.guild_id)
+        if state.loop_mode == "track":
+            state.loop_mode = "off"
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()
+            await interaction.response.send_message("⏭️ Skipped to the next track.", ephemeral=True)
+        else:
+            await interaction.response.send_message("Nothing is playing to skip.", ephemeral=True)
+
+    @discord.ui.button(emoji="⏹️", label="Stop", style=discord.ButtonStyle.danger, custom_id="evermore_music_stop", row=0)
+    async def btn_stop(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._check_same_vc(interaction)
+        if not vc:
+            return
+        state = self.cog._get_state(self.guild_id)
+        state.queue.clear()
+        state.current = None
+        state.loop_mode = "off"
+        vc.stop()
+        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
+        await interaction.followup.send("⏹️ Stopped playback and cleared the queue.", ephemeral=True)
+
+    @discord.ui.button(emoji="🔁", label="Loop", style=discord.ButtonStyle.secondary, custom_id="evermore_music_loop", row=0)
+    async def btn_loop(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._check_same_vc(interaction)
+        if not vc:
+            return
+        state = self.cog._get_state(self.guild_id)
+        order = ("off", "track", "queue")
+        state.loop_mode = order[(order.index(state.loop_mode) + 1) % len(order)]
+        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
+        await interaction.followup.send(f"🔁 Loop mode set to **{state.loop_mode.title()}**.", ephemeral=True)
+
+    @discord.ui.button(emoji="🔀", label="Shuffle", style=discord.ButtonStyle.secondary, custom_id="evermore_music_shuffle", row=0)
+    async def btn_shuffle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._check_same_vc(interaction)
+        if not vc:
+            return
+        state = self.cog._get_state(self.guild_id)
+        if len(state.queue) < 2:
+            await interaction.response.send_message("Need at least 2 queued tracks to shuffle.", ephemeral=True)
+            return
+        items = list(state.queue)
+        random.shuffle(items)
+        state.queue = deque(items)
+        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
+        await interaction.followup.send(f"🔀 Shuffled **{len(items)}** queued tracks.", ephemeral=True)
+
+    @discord.ui.button(emoji="🔉", label="-10%", style=discord.ButtonStyle.secondary, custom_id="evermore_music_voldown", row=1)
+    async def btn_voldown(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._check_same_vc(interaction)
+        if not vc:
+            return
+        state = self.cog._get_state(self.guild_id)
+        state.volume = max(0.1, round(state.volume - 0.1, 2))
+        if isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = state.volume
+        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
+
+    @discord.ui.button(emoji="🔊", label="+10%", style=discord.ButtonStyle.secondary, custom_id="evermore_music_volup", row=1)
+    async def btn_volup(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._check_same_vc(interaction)
+        if not vc:
+            return
+        state = self.cog._get_state(self.guild_id)
+        state.volume = min(1.5, round(state.volume + 0.1, 2))
+        if isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = state.volume
+        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
+
+    @discord.ui.button(emoji="📜", label="Queue", style=discord.ButtonStyle.secondary, custom_id="evermore_music_queue", row=1)
+    async def btn_queue(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        state = self.cog._get_state(self.guild_id)
+        await interaction.response.send_message(embed=self.cog._build_queue_embed(state), ephemeral=True)
+
+    @discord.ui.button(emoji="➕", label="Add Song", style=discord.ButtonStyle.success, custom_id="evermore_music_add", row=1)
+    async def btn_add(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._check_same_vc(interaction):
+            return
+        await interaction.response.send_modal(AddSongModal(self.cog))
+
+    @discord.ui.button(emoji="👋", label="Leave", style=discord.ButtonStyle.danger, custom_id="evermore_music_leave", row=1)
+    async def btn_leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._check_same_vc(interaction)
+        if not vc:
+            return
+        await self.cog._cleanup_guild(self.guild_id, vc)
+        await interaction.response.send_message("👋 Disconnected from voice channel.", ephemeral=True)
+
+
+class Music(commands.Cog):
+    """High-quality VC music player with interactive controls."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self._states: dict[int, GuildMusicState] = {}
+        self._ffmpeg_exe = _get_ffmpeg_exe()
+
+    def _get_state(self, guild_id: int) -> GuildMusicState:
+        if guild_id not in self._states:
+            self._states[guild_id] = GuildMusicState(guild_id=guild_id)
+        return self._states[guild_id]
+
+    @staticmethod
+    def _build_queue_embed(state: GuildMusicState) -> discord.Embed:
+        lines: list[str] = []
+        if state.current:
+            lines.append(f"▶️ **Now:** [{state.current.title}]({state.current.webpage_url}) (`{_format_duration(state.current.duration)}`)")
+        if state.queue:
+            for idx, tr in enumerate(list(state.queue)[:15], start=1):
+                lines.append(f"`{idx}.` [{tr.title[:65]}]({tr.webpage_url}) (`{_format_duration(tr.duration)}`)")
+            if len(state.queue) > 15:
+                lines.append(f"\n*...and **{len(state.queue) - 15}** more tracks*")
+        elif not state.current:
+            lines.append("The queue is currently empty.")
+        return make_embed(f"📜  Music Queue ({len(state.queue)} upcoming)", "\n\n".join(lines), discord.Color.teal())
+
+    async def _cleanup_guild(self, guild_id: int, vc: discord.VoiceClient | None = None) -> None:
+        state = self._states.get(guild_id)
+        if state:
+            if state.idle_task and not state.idle_task.done():
+                state.idle_task.cancel()
+            if state.prefetch_task and not state.prefetch_task.done():
+                state.prefetch_task.cancel()
+            state.queue.clear()
+            state.current = None
+            state.loop_mode = "off"
+            if state.panel_message:
+                try:
+                    await state.panel_message.edit(embed=_build_player_embed(state, None), view=None)
+                except discord.HTTPException:
+                    pass
+                state.panel_message = None
+        if vc and vc.is_connected():
+            try:
+                await vc.disconnect(force=True)
+            except discord.HTTPException:
+                pass
+
+    def _schedule_idle_disconnect(self, guild_id: int) -> None:
+        state = self._get_state(guild_id)
+        if state.idle_task and not state.idle_task.done():
+            state.idle_task.cancel()
+
+        async def _wait_and_leave() -> None:
+            await asyncio.sleep(IDLE_TIMEOUT_SEC)
+            guild = self.bot.get_guild(guild_id)
+            vc = guild.voice_client if guild else None
+            if isinstance(vc, discord.VoiceClient) and not vc.is_playing() and not vc.is_paused():
+                await self._cleanup_guild(guild_id, vc)
+
+        state.idle_task = asyncio.create_task(_wait_and_leave())
+
+    async def _prefetch_next(self, state: GuildMusicState) -> None:
+        if not state.queue:
+            return
+        nxt = state.queue[0]
+        if nxt.stream_url:
+            return
+        try:
+            await asyncio.to_thread(_resolve_stream_sync, nxt)
+        except Exception:
+            pass
+
+    async def _play_next(self, guild_id: int) -> None:
+        state = self._get_state(guild_id)
+        async with state.lock:
+            guild = self.bot.get_guild(guild_id)
+            vc = guild.voice_client if guild else None
+            if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+                state.current = None
+                return
+
+            if state.loop_mode == "track" and state.current:
+                next_track = state.current
+                next_track.stream_url = None
+            else:
+                if state.loop_mode == "queue" and state.current:
+                    state.current.stream_url = None
+                    state.queue.append(state.current)
+                if not state.queue:
+                    state.current = None
+                    await self._update_panel(state, vc)
+                    self._schedule_idle_disconnect(guild_id)
+                    return
+                next_track = state.queue.popleft()
+
+            try:
+                next_track = await asyncio.to_thread(_resolve_stream_sync, next_track)
+            except Exception as exc:
+                if state.text_channel:
+                    try:
+                        await state.text_channel.send(f"⚠️ Skipped **{next_track.title}** (`{exc}`).", delete_after=8)
+                    except discord.HTTPException:
+                        pass
+                state.current = None
+                asyncio.create_task(self._play_next(guild_id))
+                return
+
+            if not next_track.stream_url:
+                asyncio.create_task(self._play_next(guild_id))
+                return
+
+            state.current = next_track
+            if state.idle_task and not state.idle_task.done():
+                state.idle_task.cancel()
+
+            source = discord.PCMVolumeTransformer(
+                discord.FFmpegPCMAudio(
+                    next_track.stream_url,
+                    executable=self._ffmpeg_exe,
+                    before_options=FFMPEG_BEFORE_OPTS,
+                    options=FFMPEG_OPTS,
+                ),
+                volume=state.volume,
+            )
+
+            def _after_play(err: Exception | None) -> None:
+                if err:
+                    print(f"[Music Playback Error] guild={guild_id}: {err}")
+                asyncio.run_coroutine_threadsafe(self._play_next(guild_id), self.bot.loop)
+
+            vc.play(source, after=_after_play)
+            await self._update_panel(state, vc)
+
+            if state.prefetch_task and not state.prefetch_task.done():
+                state.prefetch_task.cancel()
+            state.prefetch_task = asyncio.create_task(self._prefetch_next(state))
+
+    async def _update_panel(self, state: GuildMusicState, vc: discord.VoiceClient | None) -> None:
+        embed = _build_player_embed(state, vc)
+        view = MusicPlayerView(self, state.guild_id)
+        if state.panel_message:
+            try:
+                await state.panel_message.edit(embed=embed, view=view)
+                return
+            except discord.HTTPException:
+                state.panel_message = None
+        if state.text_channel and state.current:
+            try:
+                state.panel_message = await state.text_channel.send(embed=embed, view=view)
+            except discord.HTTPException:
+                pass
+
+    async def _ensure_vc(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+    ) -> tuple[discord.VoiceClient | None, str | None]:
+        if not member.voice or not member.voice.channel:
+            return None, "Join a voice channel first!"
+        target_vc = member.voice.channel
+        vc = guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.is_connected():
+            if vc.channel != target_vc:
+                await vc.move_to(target_vc)
+            return vc, None
+        try:
+            vc = await target_vc.connect(self_deaf=True)
+            return vc, None
+        except discord.ClientException as exc:
+            return None, f"Voice connection error: `{exc}`"
+
+    async def _handle_play_interaction(self, interaction: discord.Interaction, query: str) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        await interaction.response.defer(ephemeral=True)
+        vc, err = await self._ensure_vc(interaction.guild, interaction.user)
+        if not vc:
+            await interaction.followup.send(err or "Could not join VC.", ephemeral=True)
+            return
+
+        state = self._get_state(interaction.guild.id)
+        if interaction.channel and hasattr(interaction.channel, "send"):
+            state.text_channel = interaction.channel
+
+        try:
+            tracks = await asyncio.to_thread(_extract_sync, query, interaction.user.id)
+        except Exception as exc:
+            await interaction.followup.send(f"Could not load `{query}`: `{exc}`", ephemeral=True)
+            return
+
+        if not tracks:
+            await interaction.followup.send(f"No results found for `{query}`.", ephemeral=True)
+            return
+
+        for tr in tracks:
+            state.queue.append(tr)
+
+        if not vc.is_playing() and not vc.is_paused():
+            await self._play_next(interaction.guild.id)
+            if len(tracks) > 1:
+                await interaction.followup.send(f"🎶 Queued **{len(tracks)}** tracks and started playing!", ephemeral=True)
+            else:
+                await interaction.followup.send(f"🎶 Now playing **{tracks[0].title}**!", ephemeral=True)
+        else:
+            await self._update_panel(state, vc)
+            if len(tracks) > 1:
+                await interaction.followup.send(f"➕ Added **{len(tracks)}** tracks to the queue.", ephemeral=True)
+            else:
+                await interaction.followup.send(f"➕ Added **{tracks[0].title}** to the queue (`#{len(state.queue)}`).", ephemeral=True)
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        vc = member.guild.voice_client
+        if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+            return
+        if before.channel == vc.channel and after.channel != vc.channel:
+            if not any(not m.bot for m in vc.channel.members):
+                await self._cleanup_guild(member.guild.id, vc)
+
+    # ------------------------------------------------------------------
+    # Slash Commands
+    # ------------------------------------------------------------------
+
+    @app_commands.command(name="play", description="Play a song or playlist in your current voice channel.")
+    @app_commands.describe(query="Song name or YouTube/SoundCloud URL")
+    @app_commands.guild_only()
+    async def play(self, interaction: discord.Interaction, query: str) -> None:
+        await self._handle_play_interaction(interaction, query)
+
+    @app_commands.command(name="pause", description="Pause the currently playing track.")
+    @app_commands.guild_only()
+    async def pause(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        vc = interaction.guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.is_playing():
+            vc.pause()
+            await self._update_panel(self._get_state(interaction.guild.id), vc)
+            await interaction.response.send_message("⏸️ Playback paused.", ephemeral=True)
+        else:
+            await interaction.response.send_message("Nothing is playing.", ephemeral=True)
+
+    @app_commands.command(name="resume", description="Resume paused playback.")
+    @app_commands.guild_only()
+    async def resume(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        vc = interaction.guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.is_paused():
+            vc.resume()
+            await self._update_panel(self._get_state(interaction.guild.id), vc)
+            await interaction.response.send_message("▶️ Playback resumed.", ephemeral=True)
+        else:
+            await interaction.response.send_message("Playback is not paused.", ephemeral=True)
+
+    @app_commands.command(name="skip", description="Skip to the next song in the queue.")
+    @app_commands.guild_only()
+    async def skip(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        vc = interaction.guild.voice_client
+        state = self._get_state(interaction.guild.id)
+        if state.loop_mode == "track":
+            state.loop_mode = "off"
+        if isinstance(vc, discord.VoiceClient) and (vc.is_playing() or vc.is_paused()):
+            vc.stop()
+            await interaction.response.send_message("⏭️ Skipped track.", ephemeral=True)
+        else:
+            await interaction.response.send_message("Nothing is playing to skip.", ephemeral=True)
+
+    @app_commands.command(name="stop", description="Stop playback and clear the music queue.")
+    @app_commands.guild_only()
+    async def stop(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        vc = interaction.guild.voice_client
+        state = self._get_state(interaction.guild.id)
+        state.queue.clear()
+        state.current = None
+        state.loop_mode = "off"
+        if isinstance(vc, discord.VoiceClient):
+            vc.stop()
+            await self._update_panel(state, vc)
+        await interaction.response.send_message("⏹️ Stopped playback and cleared the queue.", ephemeral=True)
+
+    @app_commands.command(name="leave", description="Disconnect the bot from voice channel.")
+    @app_commands.guild_only()
+    async def leave(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        vc = interaction.guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.is_connected():
+            await self._cleanup_guild(interaction.guild.id, vc)
+            await interaction.response.send_message("👋 Left the voice channel.", ephemeral=True)
+        else:
+            await interaction.response.send_message("I am not in a voice channel.", ephemeral=True)
+
+    @app_commands.command(name="queue", description="View upcoming songs in the music queue.")
+    @app_commands.guild_only()
+    async def queue(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.send_message(embed=self._build_queue_embed(self._get_state(interaction.guild.id)), ephemeral=True)
+
+    @app_commands.command(name="nowplaying", description="Show the interactive music player panel.")
+    @app_commands.guild_only()
+    async def nowplaying(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        state = self._get_state(interaction.guild.id)
+        vc = interaction.guild.voice_client if isinstance(interaction.guild.voice_client, discord.VoiceClient) else None
+        await interaction.response.send_message(embed=_build_player_embed(state, vc), view=MusicPlayerView(self, interaction.guild.id))
+        state.panel_message = await interaction.original_response()
+
+    @app_commands.command(name="volume", description="Set playback volume (10-150%).")
+    @app_commands.describe(percent="Volume percentage from 10 to 150")
+    @app_commands.guild_only()
+    async def volume(self, interaction: discord.Interaction, percent: app_commands.Range[int, 10, 150]) -> None:
+        if not interaction.guild:
+            return
+        state = self._get_state(interaction.guild.id)
+        state.volume = percent / 100.0
+        vc = interaction.guild.voice_client
+        if isinstance(vc, discord.VoiceClient):
+            if isinstance(vc.source, discord.PCMVolumeTransformer):
+                vc.source.volume = state.volume
+            await self._update_panel(state, vc)
+        await interaction.response.send_message(f"🔊 Volume set to **{percent}%**.", ephemeral=True)
+
+    @app_commands.command(name="loop", description="Set loop mode: off, track, or queue.")
+    @app_commands.choices(mode=[
+        app_commands.Choice(name="Off", value="off"),
+        app_commands.Choice(name="Track", value="track"),
+        app_commands.Choice(name="Queue", value="queue"),
+    ])
+    @app_commands.guild_only()
+    async def loop(self, interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
+        if not interaction.guild:
+            return
+        state = self._get_state(interaction.guild.id)
+        state.loop_mode = mode.value
+        vc = interaction.guild.voice_client
+        if isinstance(vc, discord.VoiceClient):
+            await self._update_panel(state, vc)
+        await interaction.response.send_message(f"🔁 Loop mode set to **{mode.name}**.", ephemeral=True)
+
+    @app_commands.command(name="shuffle", description="Shuffle the music queue.")
+    @app_commands.guild_only()
+    async def shuffle(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        state = self._get_state(interaction.guild.id)
+        if len(state.queue) < 2:
+            await interaction.response.send_message("Need at least 2 tracks in queue to shuffle.", ephemeral=True)
+            return
+        items = list(state.queue)
+        random.shuffle(items)
+        state.queue = deque(items)
+        if isinstance(interaction.guild.voice_client, discord.VoiceClient):
+            await self._update_panel(state, interaction.guild.voice_client)
+        await interaction.response.send_message(f"🔀 Shuffled **{len(items)}** tracks.", ephemeral=True)
+
+    @app_commands.command(name="remove", description="Remove a track from the queue by position.")
+    @app_commands.describe(position="Queue position (1, 2, ...)")
+    @app_commands.guild_only()
+    async def remove(self, interaction: discord.Interaction, position: int) -> None:
+        if not interaction.guild:
+            return
+        state = self._get_state(interaction.guild.id)
+        if position < 1 or position > len(state.queue):
+            await interaction.response.send_message("Invalid queue position.", ephemeral=True)
+            return
+        items = list(state.queue)
+        removed = items.pop(position - 1)
+        state.queue = deque(items)
+        if isinstance(interaction.guild.voice_client, discord.VoiceClient):
+            await self._update_panel(state, interaction.guild.voice_client)
+        await interaction.response.send_message(f"🗑️ Removed **{removed.title}** from the queue.", ephemeral=True)
+
+    # ------------------------------------------------------------------
+    # Prefix Commands
+    # ------------------------------------------------------------------
+
+    @commands.command(name="play", aliases=["p"])
+    @commands.guild_only()
+    async def prefix_play(self, ctx: commands.Context, *, query: str) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        vc, err = await self._ensure_vc(ctx.guild, ctx.author)
+        if not vc:
+            await ctx.reply(err or "Join a voice channel first!", delete_after=8, mention_author=False)
+            return
+        state = self._get_state(ctx.guild.id)
+        state.text_channel = ctx.channel
+
+        async with ctx.typing():
+            try:
+                tracks = await asyncio.to_thread(_extract_sync, query, ctx.author.id)
+            except Exception as exc:
+                await ctx.reply(f"Could not load `{query}`: `{exc}`", delete_after=10, mention_author=False)
+                return
+
+        if not tracks:
+            await ctx.reply(f"No results found for `{query}`.", delete_after=8, mention_author=False)
+            return
+
+        for tr in tracks:
+            state.queue.append(tr)
+
+        if not vc.is_playing() and not vc.is_paused():
+            await self._play_next(ctx.guild.id)
+            if len(tracks) > 1:
+                await ctx.reply(f"🎶 Queued **{len(tracks)}** tracks!", delete_after=6, mention_author=False)
+        else:
+            await self._update_panel(state, vc)
+            if len(tracks) > 1:
+                await ctx.reply(f"➕ Added **{len(tracks)}** tracks to the queue.", delete_after=6, mention_author=False)
+            else:
+                await ctx.reply(f"➕ Added **{tracks[0].title}** (`#{len(state.queue)}` in queue).", delete_after=6, mention_author=False)
+
+    @commands.command(name="skip", aliases=["s"])
+    @commands.guild_only()
+    async def prefix_skip(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        vc = ctx.guild.voice_client
+        state = self._get_state(ctx.guild.id)
+        if state.loop_mode == "track":
+            state.loop_mode = "off"
+        if isinstance(vc, discord.VoiceClient) and (vc.is_playing() or vc.is_paused()):
+            vc.stop()
+            await ctx.reply("⏭️ Skipped.", delete_after=5, mention_author=False)
+
+    @commands.command(name="pause")
+    @commands.guild_only()
+    async def prefix_pause(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        vc = ctx.guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.is_playing():
+            vc.pause()
+            await self._update_panel(self._get_state(ctx.guild.id), vc)
+            await ctx.reply("⏸️ Paused.", delete_after=5, mention_author=False)
+
+    @commands.command(name="resume")
+    @commands.guild_only()
+    async def prefix_resume(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        vc = ctx.guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.is_paused():
+            vc.resume()
+            await self._update_panel(self._get_state(ctx.guild.id), vc)
+            await ctx.reply("▶️ Resumed.", delete_after=5, mention_author=False)
+
+    @commands.command(name="stop")
+    @commands.guild_only()
+    async def prefix_stop(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        state = self._get_state(ctx.guild.id)
+        state.queue.clear()
+        state.current = None
+        state.loop_mode = "off"
+        vc = ctx.guild.voice_client
+        if isinstance(vc, discord.VoiceClient):
+            vc.stop()
+            await self._update_panel(state, vc)
+        await ctx.reply("⏹️ Stopped and cleared queue.", delete_after=5, mention_author=False)
+
+    @commands.command(name="leave", aliases=["dc", "disconnect"])
+    @commands.guild_only()
+    async def prefix_leave(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        vc = ctx.guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.is_connected():
+            await self._cleanup_guild(ctx.guild.id, vc)
+            await ctx.reply("👋 Disconnected.", delete_after=5, mention_author=False)
+
+    @commands.command(name="queue", aliases=["q"])
+    @commands.guild_only()
+    async def prefix_queue(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        await ctx.reply(embed=self._build_queue_embed(self._get_state(ctx.guild.id)), mention_author=False)
+
+    @commands.command(name="nowplaying", aliases=["np"])
+    @commands.guild_only()
+    async def prefix_nowplaying(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        state = self._get_state(ctx.guild.id)
+        vc = ctx.guild.voice_client if isinstance(ctx.guild.voice_client, discord.VoiceClient) else None
+        state.panel_message = await ctx.reply(embed=_build_player_embed(state, vc), view=MusicPlayerView(self, ctx.guild.id), mention_author=False)
+
+    @commands.command(name="volume", aliases=["vol"])
+    @commands.guild_only()
+    async def prefix_volume(self, ctx: commands.Context, percent: commands.Range[int, 10, 150]) -> None:
+        if not ctx.guild:
+            return
+        state = self._get_state(ctx.guild.id)
+        state.volume = percent / 100.0
+        vc = ctx.guild.voice_client
+        if isinstance(vc, discord.VoiceClient):
+            if isinstance(vc.source, discord.PCMVolumeTransformer):
+                vc.source.volume = state.volume
+            await self._update_panel(state, vc)
+        await ctx.reply(f"🔊 Volume set to **{percent}%**.", delete_after=5, mention_author=False)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(Music(bot))
