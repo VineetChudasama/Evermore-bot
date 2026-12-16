@@ -52,31 +52,31 @@ def _build_help_embed(bot: commands.Bot, category: str | None = None) -> discord
         embed.set_footer(text="<required>   •   [optional]   •   Use the dropdown below to switch categories")
     else:
         total = sum(len(v) for v in grouped.values())
-        embed = make_embed(
-            "✨  Welcome to Evermore",
-            pad_lines(
-                f"Your all-in-one server companion crafted by **@lowkey.kanha** — **{total}** slash commands across **9** modules.",
-                "──────────────────",
-            ),
-            discord.Color.teal(),
-        )
         sections = (
-            ("🛡️  Server & Safety", ("Utility", "Moderation", "Security")),
-            ("🎵  Voice & Community", ("Music", "Voice", "Community", "Chat")),
-            ("🎮  Games & Fun", ("Fun", "Games")),
+            ("## 🛡️  Server & Safety", ("Utility", "Moderation", "Security")),
+            ("## 🎵  Voice & Community", ("Music", "Voice", "Community", "Chat")),
+            ("## 🎮  Games & Fun", ("Fun", "Games")),
         )
+        blocks = [
+            f"Your all-in-one server companion crafted by **@lowkey.kanha** — **{total}** slash commands across **9** modules.",
+            "──────────────────",
+        ]
         for sec_title, keys in sections:
             lines = []
             for key in keys:
                 emoji, title, subtitle, _ = CATEGORY_META[key]
                 count = len(grouped.get(key, []))
                 lines.append(f"{emoji}  **{title}** (`{count}`)\n\u3000*{subtitle}*")
-            embed.add_field(name=sec_title, value="\n\n".join(lines), inline=False)
+            blocks.append(f"{sec_title}\n\u200b\n" + "\n\n".join(lines))
 
-        embed.add_field(
-            name="📖  How to Browse",
-            value="Use the **dropdown below** to view commands & parameters, or `/info <command>` for full details.",
-            inline=False,
+        blocks.append(
+            "## 📖  How to Browse\n\u200b\n"
+            "Use the **dropdown below** to view commands & parameters, or `/info <command>` for full details."
+        )
+        embed = make_embed(
+            "✨  Welcome to Evermore",
+            "\n\n".join(blocks),
+            discord.Color.teal(),
         )
         embed.set_footer(text="Evermore  •  Prefix & Slash commands supported")
 
