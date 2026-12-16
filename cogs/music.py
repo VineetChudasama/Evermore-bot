@@ -995,7 +995,7 @@ class Music(commands.Cog):
         vc = guild.voice_client
         if isinstance(vc, discord.VoiceClient) and vc.is_connected():
             if vc.channel != target_vc:
-                await vc.move_to(target_vc)
+                return None, f"Join {vc.channel.mention} to add songs to the queue!"
             return vc, None
         try:
             vc = await target_vc.connect(self_deaf=True)
