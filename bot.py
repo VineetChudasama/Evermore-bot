@@ -19,13 +19,13 @@ for _entry in list(_ROOT.iterdir()):
 sys.path.insert(0, str(_ROOT))
 
 # Ensure newly added music/voice dependencies are installed on hosts that don't auto-reinstall requirements.txt
-_REQUIRED_MODS = ("yt_dlp", "nacl", "imageio_ffmpeg")
+_REQUIRED_MODS = ("yt_dlp", "nacl")
 if any(importlib.util.find_spec(m) is None for m in _REQUIRED_MODS):
     req_file = _ROOT / "requirements.txt"
     if req_file.exists():
         print("Installing missing packages from requirements.txt...")
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-r", str(req_file)])
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", str(req_file)])
         except Exception as _pip_exc:
             print(f"[Startup Pip Warning] {_pip_exc}")
 
