@@ -52,21 +52,21 @@ def _build_help_embed(bot: commands.Bot, category: str | None = None) -> discord
         embed.set_footer(text="<required>   •   [optional]   •   Use the dropdown below to switch categories")
     else:
         total = sum(len(v) for v in grouped.values())
+        cat_lines = [
+            f"{emoji}  **{title}** (`{len(grouped.get(cog_name, []))}` cmds) — {subtitle}"
+            for cog_name, (emoji, title, subtitle, _) in CATEGORY_META.items()
+        ]
         embed = make_embed(
-            "Evermore — Command Panel",
-            f"Browse all **{total}** slash commands below, or pick a category tab for full usage.",
-            discord.Color.blurple(),
+            "✨  Welcome to Evermore Bot!",
+            pad_lines(
+                "Hey! I'm **Evermore**, your all-in-one Discord server companion crafted by **@lowkey.kanha** — "
+                "built for **Anti-Nuke & AutoMod security, moderation, temp VCs, high-quality VC music, giveaways, party games, and natural chat**.",
+                f"📂  **Command Categories ({total} total slash commands):**\n\n" + "\n\n".join(cat_lines),
+                "👇  **Select any category from the dropdown below** to see its commands and usage!",
+            ),
+            discord.Color.teal(),
         )
-        for cog_name, (emoji, title, _, _) in CATEGORY_META.items():
-            cmds = grouped.get(cog_name, [])
-            if cmds:
-                lines = [f"<a:arrow_nc:1457455994438287505> `/{c.name}` — {c.description}" for c in cmds]
-                embed.add_field(
-                    name=f"{emoji} {title} ({len(cmds)})",
-                    value="\n".join(lines),
-                    inline=False,
-                )
-        embed.set_footer(text="Tip: Click a category button below to see command parameters.")
+        embed.set_footer(text="Tip: Use /info <command> for detailed parameters and prefix aliases.")
 
     if bot.user:
         embed.set_thumbnail(url=bot.user.display_avatar.url)
@@ -76,10 +76,19 @@ def _build_help_embed(bot: commands.Bot, category: str | None = None) -> discord
 class CategorySelect(discord.ui.Select):
     """Dropdown menu to switch between command categories."""
 
-    def __init__(self, bot: commands.Bot, author_id: int, active: str = "Utility") -> None:
+    def __init__(self, bot: commands.Bot, author_id: int, active: str = "Overview") -> None:
         self.bot = bot
         self.author_id = author_id
         options = [
+            discord.SelectOption(
+                label="Overview",
+                value="Overview",
+                emoji="🏠",
+                description="Welcome page & all command categories",
+                default=(active == "Overview"),
+            )
+        ]
+        options.extend(
             discord.SelectOption(
                 label=title,
                 value=key,
@@ -88,7 +97,7 @@ class CategorySelect(discord.ui.Select):
                 default=(key == active),
             )
             for key, (emoji, title, subtitle, _) in CATEGORY_META.items()
-        ]
+        )
         super().__init__(placeholder="Select a category...", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction) -> None:
@@ -109,7 +118,7 @@ class CategorySelect(discord.ui.Select):
 class HelpView(discord.ui.View):
     """Interactive dropdown view for the /help command panel."""
 
-    def __init__(self, bot: commands.Bot, author_id: int, active: str = "Utility") -> None:
+    def __init__(self, bot: commands.Bot, author_id: int, active: str = "Overview") -> None:
         super().__init__(timeout=120)
         self.add_item(CategorySelect(bot, author_id, active))
 
@@ -229,8 +238,8 @@ class Utility(commands.Cog):
 
     @app_commands.command(name="help", description="Open the command panel listing all commands.")
     async def help_panel(self, interaction: discord.Interaction) -> None:
-        embed = _build_help_embed(self.bot, "Utility")
-        await interaction.response.send_message(embed=embed, view=HelpView(self.bot, interaction.user.id, "Utility"))
+        embed = _build_help_embed(self.bot, "Overview")
+        await interaction.response.send_message(embed=embed, view=HelpView(self.bot, interaction.user.id, "Overview"))
 
     def _build_cmd_info_embed(self, cmd_name: str, prefix: str, requester: discord.abc.User) -> discord.Embed | None:
         clean = cmd_name.lstrip("/.!").lower().strip()
@@ -302,8 +311,8 @@ class Utility(commands.Cog):
 
     @commands.command(name="help", aliases=["cmds", "commands"])
     async def prefix_help(self, ctx: commands.Context) -> None:
-        embed = _build_help_embed(self.bot, "Utility")
-        await ctx.reply(embed=embed, view=HelpView(self.bot, ctx.author.id, "Utility"), mention_author=False)
+        embed = _build_help_embed(self.bot, "Overview")
+        await ctx.reply(embed=embed, view=HelpView(self.bot, ctx.author.id, "Overview"), mention_author=False)
 
     def _build_ping_embed(self, requester: discord.abc.User, ws_ms: int, resp_ms: int) -> discord.Embed:
         status = "🟢 Excellent" if ws_ms < 100 else "🟡 Good" if ws_ms < 200 else "🔴 High"

@@ -1,9 +1,12 @@
 """Main entry point for the custom Discord server bot."""
 
 import asyncio
+import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import sys
+import traceback
 
 _ROOT = Path(__file__).resolve().parent
 # Fix Windows-backslash filenames if a web uploader created flat "dir\\file" entries on Linux
@@ -14,6 +17,17 @@ for _entry in list(_ROOT.iterdir()):
         _entry.rename(_target)
 
 sys.path.insert(0, str(_ROOT))
+
+# Ensure newly added music/voice dependencies are installed on hosts that don't auto-reinstall requirements.txt
+_REQUIRED_MODS = ("yt_dlp", "nacl", "imageio_ffmpeg")
+if any(importlib.util.find_spec(m) is None for m in _REQUIRED_MODS):
+    req_file = _ROOT / "requirements.txt"
+    if req_file.exists():
+        print("Installing missing packages from requirements.txt...")
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-r", str(req_file)])
+        except Exception as _pip_exc:
+            print(f"[Startup Pip Warning] {_pip_exc}")
 
 import discord
 from discord import app_commands
@@ -64,7 +78,11 @@ class ServerBot(commands.Bot):
         self.add_view(TempVCControlView())
 
         for ext in COGS:
-            await self.load_extension(ext)
+            try:
+                await self.load_extension(ext)
+            except Exception as exc:
+                print(f"[Cog Load Error] Failed to load {ext}: {exc}")
+                traceback.print_exc()
 
         guild_id = os.getenv("GUILD_ID", "").strip()
         if guild_id.isdigit():
