@@ -3,9 +3,14 @@
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+import os
 import random
+import re
 import shutil
 import sys
+import tempfile
+import time
+import uuid
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -52,6 +57,26 @@ def _get_ffmpeg_exe() -> str:
     return "ffmpeg"
 
 
+def _ensure_opus_loaded() -> bool:
+    """Try loading libopus on Linux/Windows if not already loaded."""
+    if discord.opus.is_loaded():
+        return True
+    try:
+        discord.opus._load_default()
+        if discord.opus.is_loaded():
+            return True
+    except Exception:
+        pass
+    for lib in ("libopus.so.0", "libopus.so", "opus", "libopus-0.dll"):
+        try:
+            discord.opus.load_opus(lib)
+            if discord.opus.is_loaded():
+                return True
+        except Exception:
+            continue
+    return discord.opus.is_loaded()
+
+
 def _format_duration(seconds: int | float | None) -> str:
     if not seconds or seconds <= 0:
         return "Live"
@@ -73,6 +98,7 @@ class Track:
     thumbnail: str | None = None
     stream_url: str | None = None
     user_agent: str | None = None
+    local_path: str | None = None
 
 
 @dataclass
@@ -133,6 +159,7 @@ def _extract_sync(query: str, requester_id: int) -> list[Track]:
                     uploader=(info.get("uploader") or info.get("channel") or "YouTube")[:60],
                     thumbnail=info.get("thumbnail"),
                     stream_url=info.get("url"),
+                    user_agent=(info.get("http_headers") or {}).get("User-Agent"),
                 )
             )
     return tracks
@@ -140,7 +167,6 @@ def _extract_sync(query: str, requester_id: int) -> list[Track]:
 
 def _clean_yt_error(exc: Exception) -> str:
     """Strip ANSI color codes from yt-dlp exceptions for clean Discord display."""
-    import re
     cleaned = re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).strip()
     return cleaned[:180]
 
@@ -153,42 +179,79 @@ def _apply_ydl_info(track: Track, info: dict) -> Track:
     track.thumbnail = info.get("thumbnail") or track.thumbnail
     track.uploader = (info.get("uploader") or info.get("channel") or track.uploader)[:60]
     headers = info.get("http_headers") or {}
-    track.user_agent = headers.get("User-Agent")
+    track.user_agent = headers.get("User-Agent") or track.user_agent
     return track
 
 
+def _cleanup_local_file(path: str | None) -> None:
+    if path:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def _resolve_stream_sync(track: Track) -> Track:
-    """Resolve direct high-bitrate audio stream URL with DRM/client fallbacks."""
-    if track.stream_url and "manifest" not in track.stream_url:
+    """Download audio to a temp file (or resolve stream URL) with DRM/client fallbacks."""
+    if track.local_path and os.path.exists(track.local_path):
         return track
 
+    tmp_dir = tempfile.gettempdir()
+    can_download = True
+    try:
+        can_download = shutil.disk_usage(tmp_dir).free > 50 * 1024 * 1024
+    except OSError:
+        can_download = False
+
+    out_tmpl = os.path.join(tmp_dir, f"evermore_{uuid.uuid4().hex}.%(ext)s")
+    base_opts = {
+        **YDL_STREAM_OPTS,
+        "skip_download": not can_download,
+        "outtmpl": out_tmpl,
+        "max_filesize": 35 * 1024 * 1024,
+    }
     client_attempts: list[dict] = [
-        YDL_STREAM_OPTS,
-        {**YDL_STREAM_OPTS, "extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
-        {**YDL_STREAM_OPTS, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
+        base_opts,
+        {**base_opts, "extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+        {**base_opts, "extractor_args": {"youtube": {"player_client": ["tv_embedded"]}}},
     ]
 
     last_exc: Exception | None = None
     for opts in client_attempts:
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(track.webpage_url, download=False)
-                if info and info.get("url"):
-                    return _apply_ydl_info(track, info)
+                info = ydl.extract_info(track.webpage_url, download=can_download)
+                if info:
+                    if can_download:
+                        fp = ydl.prepare_filename(info)
+                        if fp and os.path.exists(fp):
+                            track.local_path = fp
+                            return _apply_ydl_info(track, info)
+                    if info.get("url"):
+                        return _apply_ydl_info(track, info)
         except Exception as exc:
             last_exc = exc
 
     # Last-resort fallback: search SoundCloud by track title if YouTube is blocked/DRM on host IP
     if track.title and ("youtube.com" in track.webpage_url or "youtu.be" in track.webpage_url):
         try:
-            with yt_dlp.YoutubeDL(YDL_STREAM_OPTS) as ydl:
-                sc_info = ydl.extract_info(f"scsearch1:{track.title}", download=False)
+            with yt_dlp.YoutubeDL(base_opts) as ydl:
+                sc_info = ydl.extract_info(f"scsearch1:{track.title}", download=can_download)
                 entries = (sc_info or {}).get("entries") or []
-                if entries and entries[0] and entries[0].get("url"):
-                    return _apply_ydl_info(track, entries[0])
+                if entries and entries[0]:
+                    if can_download:
+                        fp = ydl.prepare_filename(entries[0])
+                        if fp and os.path.exists(fp):
+                            track.local_path = fp
+                            return _apply_ydl_info(track, entries[0])
+                    if entries[0].get("url"):
+                        return _apply_ydl_info(track, entries[0])
         except Exception:
             pass
 
+    if track.stream_url and "manifest" not in track.stream_url:
+        return track
     if last_exc:
         raise last_exc
     return track
@@ -380,7 +443,8 @@ class Music(commands.Cog):
         self.bot = bot
         self._states: dict[int, GuildMusicState] = {}
         self._ffmpeg_exe = _get_ffmpeg_exe()
-        print(f"[Music] ffmpeg={self._ffmpeg_exe} | opus_loaded={discord.opus.is_loaded()}")
+        opus_ok = _ensure_opus_loaded()
+        print(f"[Music] ffmpeg={self._ffmpeg_exe} | opus_loaded={opus_ok}")
 
     def _get_state(self, guild_id: int) -> GuildMusicState:
         if guild_id not in self._states:
@@ -488,7 +552,7 @@ class Music(commands.Cog):
                 asyncio.create_task(self._play_next(guild_id))
                 return
 
-            if not next_track.stream_url:
+            if not next_track.local_path and not next_track.stream_url:
                 asyncio.create_task(self._play_next(guild_id))
                 return
 
@@ -496,28 +560,98 @@ class Music(commands.Cog):
             if state.idle_task and not state.idle_task.done():
                 state.idle_task.cancel()
 
-            before_opts = FFMPEG_BEFORE_OPTS
-            if next_track.user_agent:
-                safe_ua = next_track.user_agent.replace('"', "")
-                before_opts = f'{before_opts} -user_agent "{safe_ua}"'
+            audio_target = next_track.local_path or next_track.stream_url
+            if next_track.local_path:
+                before_opts = "-nostdin"
+            else:
+                before_opts = FFMPEG_BEFORE_OPTS
+                if next_track.user_agent:
+                    safe_ua = next_track.user_agent.replace('"', "")
+                    before_opts = f'{before_opts} -user_agent "{safe_ua}"'
 
-            source = discord.PCMVolumeTransformer(
-                discord.FFmpegPCMAudio(
-                    next_track.stream_url,
-                    executable=self._ffmpeg_exe,
-                    before_options=before_opts,
-                    options=FFMPEG_OPTS,
-                    stderr=sys.stderr,
-                ),
-                volume=state.volume,
-            )
+            stderr_file = tempfile.TemporaryFile(mode="w+b")
+            started_at = time.monotonic()
+
+            try:
+                _ensure_opus_loaded()
+                source = discord.PCMVolumeTransformer(
+                    discord.FFmpegPCMAudio(
+                        audio_target,
+                        executable=self._ffmpeg_exe,
+                        before_options=before_opts,
+                        options=FFMPEG_OPTS,
+                        stderr=stderr_file,
+                    ),
+                    volume=state.volume,
+                )
+            except Exception as exc:
+                stderr_file.close()
+                _cleanup_local_file(next_track.local_path)
+                next_track.local_path = None
+                print(f"[Music FFmpeg Init Error] guild={guild_id}: {exc}")
+                if state.text_channel:
+                    try:
+                        await state.text_channel.send(
+                            f"⚠️ Could not start audio for **{next_track.title}**: `{exc}`",
+                            delete_after=12,
+                        )
+                    except discord.HTTPException:
+                        pass
+                state.current = None
+                asyncio.create_task(self._play_next(guild_id))
+                return
 
             def _after_play(err: Exception | None) -> None:
+                elapsed = time.monotonic() - started_at
+                ffmpeg_err_text = ""
+                try:
+                    stderr_file.seek(0)
+                    raw = stderr_file.read().decode("utf-8", errors="ignore").strip()
+                    if raw:
+                        ffmpeg_err_text = raw.splitlines()[-1][:200]
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        stderr_file.close()
+                    except Exception:
+                        pass
+
+                _cleanup_local_file(next_track.local_path)
+                next_track.local_path = None
+
                 if err:
                     print(f"[Music Playback Error] guild={guild_id}: {err}")
+                if (err or (elapsed < 2.0 and (next_track.duration or 0) > 5)) and ffmpeg_err_text:
+                    print(f"[Music FFmpeg stderr] guild={guild_id}: {ffmpeg_err_text}")
+                    if state.text_channel:
+                        asyncio.run_coroutine_threadsafe(
+                            state.text_channel.send(
+                                f"⚠️ Audio stopped early for **{next_track.title}** (`{ffmpeg_err_text}`).",
+                                delete_after=12,
+                            ),
+                            self.bot.loop,
+                        )
                 asyncio.run_coroutine_threadsafe(self._play_next(guild_id), self.bot.loop)
 
-            vc.play(source, after=_after_play)
+            try:
+                vc.play(source, after=_after_play)
+            except Exception as exc:
+                stderr_file.close()
+                _cleanup_local_file(next_track.local_path)
+                next_track.local_path = None
+                print(f"[Music vc.play Error] guild={guild_id}: {exc}")
+                if state.text_channel:
+                    try:
+                        await state.text_channel.send(
+                            f"⚠️ Voice playback error for **{next_track.title}**: `{exc}`",
+                            delete_after=12,
+                        )
+                    except discord.HTTPException:
+                        pass
+                state.current = None
+                return
+
             await self._update_panel(state, vc)
 
             if state.prefetch_task and not state.prefetch_task.done():
