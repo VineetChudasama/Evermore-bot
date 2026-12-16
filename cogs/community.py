@@ -93,7 +93,10 @@ class AddEmojiView(discord.ui.View):
             embed = self.build_prompt_embed(interaction.guild.name)
 
         if edit_original:
-            await interaction.edit_original_response(embed=embed, view=self)
+            if interaction.message:
+                await interaction.message.edit(embed=embed, view=self)
+            else:
+                await interaction.edit_original_response(embed=embed, view=self)
         else:
             await interaction.response.edit_message(embed=embed, view=self)
 
@@ -127,6 +130,8 @@ class AddEmojiView(discord.ui.View):
                         self.added.append(str(new_emoji))
         except discord.HTTPException as exc:
             self.failed.append(f"`:{name}:` ({exc.text[:40]})")
+        except Exception as exc:
+            self.failed.append(f"`:{name}:` ({str(exc)[:40]})")
 
         await self._advance(interaction, edit_original=True)
 
@@ -209,7 +214,10 @@ class AddStickerView(discord.ui.View):
             embed.set_thumbnail(url=created.url)
             embed.set_footer(text=f"Added by {interaction.user.name}", icon_url=interaction.user.display_avatar.url)
             embed.timestamp = discord.utils.utcnow()
-            await interaction.edit_original_response(embed=embed, view=self)
+            if interaction.message:
+                await interaction.message.edit(embed=embed, view=self)
+            else:
+                await interaction.edit_original_response(embed=embed, view=self)
         except discord.HTTPException as exc:
             await interaction.followup.send(f"Could not add sticker: `{exc.text}`", ephemeral=True)
 
