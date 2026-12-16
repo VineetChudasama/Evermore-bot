@@ -93,9 +93,9 @@ def _ensure_opus_loaded() -> bool:
 
 
 class BufferedAudioSource(discord.AudioSource):
-    """Pre-buffer PCM frames in a background thread to prevent glitches and speed-up/slow-down."""
+    """Pre-buffer audio frames in a background thread to prevent glitches and speed-up/slow-down."""
 
-    def __init__(self, inner: discord.AudioSource, max_frames: int = 125) -> None:
+    def __init__(self, inner: discord.AudioSource, max_frames: int = 250) -> None:
         self._inner = inner
         self._q: queue.Queue[bytes] = queue.Queue(maxsize=max_frames)
         self._stop = threading.Event()
@@ -124,11 +124,11 @@ class BufferedAudioSource(discord.AudioSource):
             except queue.Full:
                 pass
 
-    def prime(self, min_frames: int = 20, timeout: float = 0.5) -> None:
-        """Wait briefly for initial frames to buffer before starting playback."""
+    def prime(self, min_frames: int = 50, timeout: float = 1.5) -> None:
+        """Wait briefly for initial frames (1s) to buffer before starting playback."""
         deadline = time.monotonic() + timeout
         while not self._eof.is_set() and self._q.qsize() < min_frames and time.monotonic() < deadline:
-            time.sleep(0.05)
+            time.sleep(0.02)
 
     def read(self) -> bytes:
         if self._stop.is_set():
@@ -535,6 +535,12 @@ class Music(commands.Cog):
         self.bot = bot
         self._states: dict[int, GuildMusicState] = {}
         self._ffmpeg_exe = _get_ffmpeg_exe()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            except Exception:
+                pass
         opus_ok = _ensure_opus_loaded()
         print(f"[Music] ffmpeg={self._ffmpeg_exe} | opus_loaded={opus_ok}")
 
@@ -582,8 +588,11 @@ class Music(commands.Cog):
     async def _prefetch_next(self, state: GuildMusicState) -> None:
         if not state.queue:
             return
+        await asyncio.sleep(3.0)
+        if not state.queue:
+            return
         nxt = state.queue[0]
-        if nxt.stream_url:
+        if nxt.local_path or nxt.stream_url:
             return
         try:
             await asyncio.to_thread(_resolve_stream_sync, nxt)
@@ -664,7 +673,7 @@ class Music(commands.Cog):
                     buffered_source = BufferedAudioSource(raw_source)
                     await asyncio.to_thread(buffered_source.prime)
                     source: discord.AudioSource = buffered_source
-                elif not opus_ok:
+                elif abs(state.volume - 1.0) < 0.01 or not opus_ok:
                     opus_opts = "-vn -threads 1"
                     if abs(state.volume - 1.0) >= 0.01:
                         opus_opts = f"{opus_opts} -af volume={state.volume}"
