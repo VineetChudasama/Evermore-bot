@@ -166,6 +166,19 @@ async def init_db() -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS member_invites (
+                guild_id INTEGER NOT NULL,
+                member_id INTEGER NOT NULL,
+                inviter_id INTEGER,
+                invite_code TEXT,
+                join_source TEXT NOT NULL DEFAULT 'unknown',
+                joined_at REAL NOT NULL,
+                PRIMARY KEY (guild_id, member_id)
+            )
+            """
+        )
         await db.commit()
 
 
@@ -563,6 +576,74 @@ async def delete_temp_vc(channel_id: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM temp_vcs WHERE channel_id = ?", (channel_id,))
         await db.commit()
+
+
+async def save_member_invite(
+    guild_id: int,
+    member_id: int,
+    inviter_id: int | None,
+    invite_code: str | None,
+    join_source: str,
+    joined_at: float,
+) -> None:
+    """Record how a member joined a guild (invite, vanity, or unknown)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO member_invites
+                (guild_id, member_id, inviter_id, invite_code, join_source, joined_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, member_id, inviter_id, invite_code, join_source, joined_at),
+        )
+        await db.commit()
+
+
+async def get_member_invite(guild_id: int, member_id: int) -> dict | None:
+    """Fetch invite tracking info for a specific member."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM member_invites WHERE guild_id = ? AND member_id = ?",
+            (guild_id, member_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def get_inviter_members(guild_id: int, inviter_id: int) -> list[dict]:
+    """Return all tracked members invited by inviter_id, newest first."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT member_id, invite_code, joined_at
+            FROM member_invites
+            WHERE guild_id = ? AND inviter_id = ? AND join_source = 'invite'
+            ORDER BY joined_at DESC
+            """,
+            (guild_id, inviter_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+
+async def get_invite_leaderboard(guild_id: int, limit: int = 15) -> list[tuple[int, int]]:
+    """Return top inviters [(inviter_id, count), ...] for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            """
+            SELECT inviter_id, COUNT(*) AS cnt
+            FROM member_invites
+            WHERE guild_id = ? AND inviter_id IS NOT NULL AND join_source = 'invite'
+            GROUP BY inviter_id
+            ORDER BY cnt DESC
+            LIMIT ?
+            """,
+            (guild_id, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [(row[0], row[1]) for row in rows]
 
 
 async def set_afk(guild_id: int, user_id: int, reason: str, since_ts: float) -> None:

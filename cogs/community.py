@@ -21,9 +21,13 @@ from utils.db import (
     get_giveaway,
     get_giveaway_entries,
     get_guild_settings,
+    get_invite_leaderboard,
+    get_inviter_members,
+    get_member_invite,
     mark_giveaway_ended,
     pop_afk,
     remove_giveaway_entry,
+    save_member_invite,
     set_afk,
     update_guild_setting,
 )
@@ -458,10 +462,84 @@ class Community(commands.Cog):
         self.bot = bot
         self._tasks: dict[int, asyncio.Task] = {}
         self._recent_welcomes: deque[int] = deque(maxlen=6)
+        self._invite_cache: dict[int, dict[str, int]] = {}
+        self._vanity_cache: dict[int, tuple[str | None, int]] = {}
 
     async def cog_load(self) -> None:
         for record in await get_active_giveaways():
             self._schedule_giveaway(record)
+        if self.bot.is_ready():
+            for guild in self.bot.guilds:
+                await self._cache_guild_invites(guild)
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        for guild in self.bot.guilds:
+            await self._cache_guild_invites(guild)
+
+    async def _cache_guild_invites(self, guild: discord.Guild) -> None:
+        """Snapshot invite uses and vanity invite uses for a guild."""
+        try:
+            invites = await guild.invites()
+            self._invite_cache[guild.id] = {inv.code: (inv.uses or 0) for inv in invites}
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        try:
+            vanity = await guild.vanity_invite()
+            if vanity:
+                self._vanity_cache[guild.id] = (vanity.code, vanity.uses or 0)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    @commands.Cog.listener()
+    async def on_invite_create(self, invite: discord.Invite) -> None:
+        if invite.guild and isinstance(invite.guild, discord.Guild):
+            cache = self._invite_cache.setdefault(invite.guild.id, {})
+            cache[invite.code] = invite.uses or 0
+
+    @commands.Cog.listener()
+    async def on_invite_delete(self, invite: discord.Invite) -> None:
+        if invite.guild and isinstance(invite.guild, discord.Guild):
+            cache = self._invite_cache.get(invite.guild.id)
+            if cache:
+                cache.pop(invite.code, None)
+
+    async def _track_member_invite(self, member: discord.Member) -> None:
+        """Determine which invite or vanity URL a new member used and persist it."""
+        guild = member.guild
+        prev_invites = self._invite_cache.get(guild.id, {})
+        inviter_id: int | None = None
+        invite_code: str | None = None
+        join_source = "unknown"
+
+        try:
+            current_invites = await guild.invites()
+            for inv in current_invites:
+                prev_uses = prev_invites.get(inv.code, 0)
+                cur_uses = inv.uses or 0
+                if cur_uses > prev_uses or (inv.code not in prev_invites and cur_uses >= 1):
+                    inviter_id = inv.inviter.id if inv.inviter else None
+                    invite_code = inv.code
+                    join_source = "invite"
+                    break
+            self._invite_cache[guild.id] = {inv.code: (inv.uses or 0) for inv in current_invites}
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+        if join_source == "unknown":
+            prev_v_code, prev_v_uses = self._vanity_cache.get(guild.id, (None, 0))
+            try:
+                vanity = await guild.vanity_invite()
+                if vanity:
+                    cur_v_uses = vanity.uses or 0
+                    if cur_v_uses > prev_v_uses or (prev_v_code == vanity.code and cur_v_uses > prev_v_uses):
+                        invite_code = vanity.code
+                        join_source = "vanity"
+                    self._vanity_cache[guild.id] = (vanity.code, cur_v_uses)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+        await save_member_invite(guild.id, member.id, inviter_id, invite_code, join_source, time.time())
 
     def _schedule_giveaway(self, record: dict) -> None:
         msg_id = record["message_id"]
@@ -766,10 +844,139 @@ class Community(commands.Cog):
         embed.timestamp = discord.utils.utcnow()
         await ctx.reply(embed=embed, mention_author=False)
 
+    async def _build_invitedby_embed(self, guild: discord.Guild, target: discord.Member) -> discord.Embed:
+        rec = await get_member_invite(guild.id, target.id)
+        if not rec:
+            source_text = "*No join record found (joined before invite tracking was enabled).*"
+            code_text = "`N/A`"
+            joined_text = discord.utils.format_dt(target.joined_at, style="R") if target.joined_at else "`Unknown`"
+        elif rec["join_source"] == "vanity":
+            vanity_code = rec.get("invite_code") or guild.vanity_url_code or "vanity"
+            source_text = f"✨ **Joined by Vanity URL** (`discord.gg/{vanity_code}`)"
+            code_text = f"`{vanity_code}` (Vanity)"
+            joined_text = f"<t:{int(rec['joined_at'])}:R>  •  <t:{int(rec['joined_at'])}:f>"
+        elif rec["join_source"] == "invite" and rec.get("inviter_id"):
+            inviter_id = rec["inviter_id"]
+            source_text = f"<@{inviter_id}> (`{inviter_id}`)"
+            code_text = f"`{rec.get('invite_code') or 'Unknown'}`"
+            joined_text = f"<t:{int(rec['joined_at'])}:R>  •  <t:{int(rec['joined_at'])}:f>"
+        else:
+            source_text = "*Unknown / Direct / Discovery*"
+            code_text = "`N/A`"
+            joined_text = f"<t:{int(rec['joined_at'])}:R>  •  <t:{int(rec['joined_at'])}:f>"
+
+        embed = make_embed(
+            f"📩  Invite Info  •  {target.display_name}",
+            pad_lines(
+                f"👤 **Member:** {target.mention} (`{target.id}`)",
+                f"🔗 **Invited By:** {source_text}",
+                f"🏷️ **Invite Code:** {code_text}",
+                f"📅 **Joined:** {joined_text}",
+            ),
+            discord.Color.teal(),
+        )
+        embed.set_thumbnail(url=target.display_avatar.url)
+        embed.set_footer(text=f"Server: {guild.name}")
+        embed.timestamp = discord.utils.utcnow()
+        return embed
+
+    async def _build_invites_embed(self, guild: discord.Guild, target: discord.Member) -> discord.Embed:
+        rows = await get_inviter_members(guild.id, target.id)
+        if rows:
+            lines = [
+                f"`{idx}.` <@{r['member_id']}> — <t:{int(r['joined_at'])}:R> (`{r['invite_code'] or 'invite'}`)"
+                for idx, r in enumerate(rows[:20], start=1)
+            ]
+            if len(rows) > 20:
+                lines.append(f"\n*...and **{len(rows) - 20}** more members*")
+            list_text = "\n".join(lines)
+        else:
+            list_text = "*No tracked invites recorded for this member yet.*"
+
+        embed = make_embed(
+            f"🎟️  Invites  •  {target.display_name}",
+            pad_lines(
+                f"👤 **Inviter:** {target.mention}",
+                f"📊 **Total Tracked Invites:** **{len(rows)}**",
+                f"**Invited Members:**\n{list_text}",
+            ),
+            discord.Color.blurple(),
+        )
+        embed.set_thumbnail(url=target.display_avatar.url)
+        embed.set_footer(text=f"Server: {guild.name}")
+        embed.timestamp = discord.utils.utcnow()
+        return embed
+
+    async def _build_invite_lb_embed(self, guild: discord.Guild) -> discord.Embed:
+        rows = await get_invite_leaderboard(guild.id, limit=15)
+        medals = ("🥇", "🥈", "🥉")
+        if rows:
+            lines = [
+                f"{medals[i] if i < 3 else f'`{i + 1}.`'}  <@{uid}> — **{cnt}** {'invite' if cnt == 1 else 'invites'}"
+                for i, (uid, cnt) in enumerate(rows)
+            ]
+            desc = "\n\n".join(lines)
+        else:
+            desc = "*No tracked invites recorded yet.*"
+        embed = make_embed(f"🏆  Invite Leaderboard  •  {guild.name}", desc, discord.Color.gold())
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        embed.timestamp = discord.utils.utcnow()
+        return embed
+
+    @app_commands.command(name="invitedby", description="Check who invited a member (or if they joined by vanity URL).")
+    @app_commands.describe(member="Member to check (defaults to yourself)")
+    @app_commands.guild_only()
+    async def invitedby(self, interaction: discord.Interaction, member: discord.Member | None = None) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        target = member or interaction.user
+        await interaction.response.send_message(embed=await self._build_invitedby_embed(interaction.guild, target))
+
+    @commands.command(name="invitedby", aliases=["inviter", "whoinvited"])
+    @commands.guild_only()
+    async def prefix_invitedby(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        target = member or ctx.author
+        await ctx.reply(embed=await self._build_invitedby_embed(ctx.guild, target), mention_author=False)
+
+    @app_commands.command(name="invites", description="See all members invited by a user.")
+    @app_commands.describe(member="Member whose invites to view (defaults to yourself)")
+    @app_commands.guild_only()
+    async def invites(self, interaction: discord.Interaction, member: discord.Member | None = None) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        target = member or interaction.user
+        await interaction.response.send_message(embed=await self._build_invites_embed(interaction.guild, target))
+
+    @commands.command(name="invites")
+    @commands.guild_only()
+    async def prefix_invites(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        target = member or ctx.author
+        await ctx.reply(embed=await self._build_invites_embed(ctx.guild, target), mention_author=False)
+
+    @app_commands.command(name="invite_leaderboard", description="View the server's top inviters leaderboard.")
+    @app_commands.guild_only()
+    async def invite_leaderboard(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.send_message(embed=await self._build_invite_lb_embed(interaction.guild))
+
+    @commands.command(name="invite_leaderboard", aliases=["inviteboard", "ilb", "topinvites"])
+    @commands.guild_only()
+    async def prefix_invite_leaderboard(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        await ctx.reply(embed=await self._build_invite_lb_embed(ctx.guild), mention_author=False)
+
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
         if member.bot:
             return
+        await self._track_member_invite(member)
         settings = await get_guild_settings(member.guild.id)
         channel_id = settings.get("welcome_channel_id")
         if not channel_id:
