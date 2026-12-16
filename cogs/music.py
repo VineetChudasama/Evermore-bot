@@ -1096,6 +1096,30 @@ class Music(commands.Cog):
             await self._update_panel(state, vc)
         await ctx.reply(f"🔊 Volume set to **{percent}%**.", delete_after=5, mention_author=False)
 
+    @commands.command(name="music_debug", aliases=["mdebug"])
+    @commands.guild_only()
+    async def prefix_music_debug(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        try:
+            import davey as _davey
+            davey_ver = getattr(_davey, "__version__", "installed")
+        except Exception as exc:
+            davey_ver = f"missing ({exc})"
+        vc = ctx.guild.voice_client
+        conn = getattr(vc, "_connection", None) if isinstance(vc, discord.VoiceClient) else None
+        state = self._get_state(ctx.guild.id)
+        ff_ok = bool(shutil.which(self._ffmpeg_exe) or os.path.exists(self._ffmpeg_exe))
+        lines = [
+            f"• `discord.py`: `{discord.__version__}` | `davey`: `{davey_ver}`",
+            f"• `ffmpeg`: `{self._ffmpeg_exe}` (exists: `{ff_ok}`)",
+            f"• `opus_loaded`: `{discord.opus.is_loaded()}`",
+            f"• `vc`: `{bool(vc and vc.is_connected())}` | `playing`: `{bool(vc and vc.is_playing())}` | `paused`: `{bool(vc and vc.is_paused())}`",
+            f"• `dave_session`: `{bool(getattr(conn, 'dave_session', None))}` | `can_encrypt`: `{getattr(conn, 'can_encrypt', None)}`",
+            f"• `current`: `{state.current.title if state.current else None}` | `local`: `{bool(state.current and state.current.local_path)}`",
+        ]
+        await ctx.reply(embed=make_embed("🛠️  Music Diagnostics", "\n".join(lines), discord.Color.blurple()), mention_author=False)
+
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Music(bot))
