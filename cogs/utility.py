@@ -15,9 +15,9 @@ CATEGORY_META = {
     "Fun": ("<a:game_xd:1577266925954797599>", "1v1 & Duel Games", "RPS, Tic-Tac-Toe, Connect 4 & Duel", discord.Color.gold()),
     "Games": ("🕹️", "Party & Strategy", "Wordle, Trivia, Checkers, Mines & Imposter", discord.Color.purple()),
     "Community": ("🎁", "Community", "Giveaways & server role directory", discord.Color.magenta()),
-    "Chat": ("💬", "Chat", "English & Hinglish conversation settings", discord.Color.green()),
+    "Chat": ("<:1chat:1581658769769758730>", "Chat", "English & Hinglish conversation settings", discord.Color.green()),
     "Voice": ("🎙️", "Temp VC", "Custom VC panel & Join-to-Create", discord.Color.teal()),
-    "Music": ("🎵", "Music", "High-quality VC music player & queue", discord.Color.purple()),
+    "Music": ("<a:rd_musicop_imp:1582667957975130275>", "Music", "High-quality VC music player & queue", discord.Color.purple()),
 }
 
 
@@ -54,8 +54,8 @@ def _build_help_embed(bot: commands.Bot, category: str | None = None) -> discord
         total = sum(len(v) for v in grouped.values())
         sections = (
             ("## 🛡️  Server & Safety", ("Utility", "Moderation", "Security")),
-            ("## 🎵  Voice & Community", ("Music", "Voice", "Community", "Chat")),
-            ("## 🎮  Games & Fun", ("Fun", "Games")),
+            ("## <a:dil_Music:1582667477161345147>  Voice & Community", ("Music", "Voice", "Community", "Chat")),
+            ("## <:sp_gamer:1582669166664745132>  Games & Fun", ("Fun", "Games")),
         )
         blocks = [
             f"Your all-in-one server companion crafted by **@lowkey.kanha** — **{total}** slash commands across **9** modules.",
