@@ -35,6 +35,7 @@ YDL_SEARCH_OPTS = {
     "default_search": "ytsearch",
     "quiet": True,
     "no_warnings": True,
+    "noprogress": True,
     "skip_download": True,
     "source_address": "0.0.0.0",
 }
@@ -44,9 +45,22 @@ YDL_STREAM_OPTS = {
     "noplaylist": True,
     "quiet": True,
     "no_warnings": True,
+    "noprogress": True,
     "skip_download": True,
     "source_address": "0.0.0.0",
 }
+
+
+def _ydl_opts_with_cookies(opts: dict) -> dict:
+    """Attach optional YouTube cookies file if YT_COOKIES_PATH or cookies.txt exists."""
+    cookie_path = os.getenv("YT_COOKIES_PATH", "").strip()
+    if not cookie_path:
+        candidate = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cookies.txt")
+        if os.path.exists(candidate):
+            cookie_path = candidate
+    if cookie_path and os.path.exists(cookie_path):
+        return {**opts, "cookiefile": cookie_path}
+    return opts
 
 
 def _get_ffmpeg_exe() -> str:
@@ -160,6 +174,7 @@ class Track:
     stream_url: str | None = None
     user_agent: str | None = None
     local_path: str | None = None
+    raw_query: str | None = None
 
 
 @dataclass
@@ -177,14 +192,22 @@ class GuildMusicState:
 
 
 def _extract_sync(query: str, requester_id: int) -> list[Track]:
-    """Extract track(s) quickly using yt-dlp (flat for playlists)."""
+    """Extract track(s) quickly using yt-dlp (flat for playlists), with SoundCloud fallback."""
     is_url = query.startswith(("http://", "https://"))
-    search_query = query if is_url else f"ytsearch1:{query}"
+    search_queries = [query] if is_url else [f"ytsearch1:{query}", f"scsearch1:{query}"]
     tracks: list[Track] = []
-    with yt_dlp.YoutubeDL(YDL_SEARCH_OPTS) as ydl:
-        info = ydl.extract_info(search_query, download=False)
+    search_opts = _ydl_opts_with_cookies(YDL_SEARCH_OPTS)
+    last_exc: Exception | None = None
+
+    for search_query in search_queries:
+        try:
+            with yt_dlp.YoutubeDL(search_opts) as ydl:
+                info = ydl.extract_info(search_query, download=False)
+        except Exception as exc:
+            last_exc = exc
+            continue
         if not info:
-            return []
+            continue
         entries = info.get("entries")
         if entries is not None:
             for entry in entries:
@@ -206,6 +229,7 @@ def _extract_sync(query: str, requester_id: int) -> list[Track]:
                         uploader=(entry.get("uploader") or entry.get("channel") or "YouTube")[:60],
                         thumbnail=thumb,
                         stream_url=entry.get("url") if "acodec" in entry and entry.get("url", "").startswith("http") else None,
+                        raw_query=None if is_url else query,
                     )
                 )
         else:
@@ -220,8 +244,14 @@ def _extract_sync(query: str, requester_id: int) -> list[Track]:
                     thumbnail=info.get("thumbnail"),
                     stream_url=info.get("url"),
                     user_agent=(info.get("http_headers") or {}).get("User-Agent"),
+                    raw_query=None if is_url else query,
                 )
             )
+        if tracks:
+            return tracks
+
+    if last_exc:
+        raise last_exc
     return tracks
 
 
@@ -266,7 +296,7 @@ def _resolve_stream_sync(track: Track) -> Track:
 
     out_tmpl = os.path.join(tmp_dir, f"evermore_{uuid.uuid4().hex}.%(ext)s")
     base_opts = {
-        **YDL_STREAM_OPTS,
+        **_ydl_opts_with_cookies(YDL_STREAM_OPTS),
         "skip_download": not can_download,
         "outtmpl": out_tmpl,
         "max_filesize": 35 * 1024 * 1024,
@@ -293,11 +323,13 @@ def _resolve_stream_sync(track: Track) -> Track:
         except Exception as exc:
             last_exc = exc
 
-    # Last-resort fallback: search SoundCloud by track title if YouTube is blocked/DRM on host IP
-    if track.title and ("youtube.com" in track.webpage_url or "youtu.be" in track.webpage_url):
+    # Last-resort fallback: search SoundCloud using clean query/title if YouTube is blocked/DRM on host IP
+    if (track.raw_query or track.title) and ("youtube.com" in track.webpage_url or "youtu.be" in track.webpage_url):
+        cleaned_title = re.sub(r"\s*[\(\[].*?[\)\]]", "", track.title).split("|")[0].strip()
+        sc_query = track.raw_query or cleaned_title or track.title
         try:
             with yt_dlp.YoutubeDL(base_opts) as ydl:
-                sc_info = ydl.extract_info(f"scsearch1:{track.title}", download=can_download)
+                sc_info = ydl.extract_info(f"scsearch1:{sc_query}", download=can_download)
                 entries = (sc_info or {}).get("entries") or []
                 if entries and entries[0]:
                     if can_download:
@@ -754,7 +786,10 @@ class Music(commands.Cog):
     async def _handle_play_interaction(self, interaction: discord.Interaction, query: str) -> None:
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return
-        await interaction.response.defer(ephemeral=True)
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except discord.NotFound:
+            return
         vc, err = await self._ensure_vc(interaction.guild, interaction.user)
         if not vc:
             await interaction.followup.send(err or "Could not join VC.", ephemeral=True)
