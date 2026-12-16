@@ -52,21 +52,33 @@ def _build_help_embed(bot: commands.Bot, category: str | None = None) -> discord
         embed.set_footer(text="<required>   •   [optional]   •   Use the dropdown below to switch categories")
     else:
         total = sum(len(v) for v in grouped.values())
-        cat_lines = [
-            f"{emoji}  **{title}** (`{len(grouped.get(cog_name, []))}` cmds) — {subtitle}"
-            for cog_name, (emoji, title, subtitle, _) in CATEGORY_META.items()
-        ]
         embed = make_embed(
-            "✨  Welcome to Evermore Bot!",
+            "✨  Welcome to Evermore",
             pad_lines(
-                "Hey! I'm **Evermore**, your all-in-one Discord server companion crafted by **@lowkey.kanha** — "
-                "built for **Anti-Nuke & AutoMod security, moderation, temp VCs, high-quality VC music, giveaways, party games, and natural chat**.",
-                f"📂  **Command Categories ({total} total slash commands):**\n\n" + "\n\n".join(cat_lines),
-                "👇  **Select any category from the dropdown below** to see its commands and usage!",
+                f"Your all-in-one server companion crafted by **@lowkey.kanha** — **{total}** slash commands across **9** modules.",
+                "──────────────────",
             ),
             discord.Color.teal(),
         )
-        embed.set_footer(text="Tip: Use /info <command> for detailed parameters and prefix aliases.")
+        sections = (
+            ("🛡️  Server & Safety", ("Utility", "Moderation", "Security")),
+            ("🎵  Voice & Community", ("Music", "Voice", "Community", "Chat")),
+            ("🎮  Games & Fun", ("Fun", "Games")),
+        )
+        for sec_title, keys in sections:
+            lines = []
+            for key in keys:
+                emoji, title, subtitle, _ = CATEGORY_META[key]
+                count = len(grouped.get(key, []))
+                lines.append(f"{emoji}  **{title}** (`{count}`)\n\u3000*{subtitle}*")
+            embed.add_field(name=sec_title, value="\n\n".join(lines), inline=False)
+
+        embed.add_field(
+            name="📖  How to Browse",
+            value="Use the **dropdown below** to view commands & parameters, or `/info <command>` for full details.",
+            inline=False,
+        )
+        embed.set_footer(text="Evermore  •  Prefix & Slash commands supported")
 
     if bot.user:
         embed.set_thumbnail(url=bot.user.display_avatar.url)

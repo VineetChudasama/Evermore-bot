@@ -19,6 +19,7 @@ except ImportError:
 FFMPEG_BEFORE_OPTS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 FFMPEG_OPTS = "-vn"
 IDLE_TIMEOUT_SEC = 180
+EMPTY_VC_TIMEOUT_SEC = 60
 
 YDL_SEARCH_OPTS = {
     "format": "bestaudio/best",
@@ -83,6 +84,7 @@ class GuildMusicState:
     text_channel: discord.abc.Messageable | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     idle_task: asyncio.Task | None = None
+    empty_task: asyncio.Task | None = None
     prefetch_task: asyncio.Task | None = None
 
 
@@ -360,6 +362,8 @@ class Music(commands.Cog):
         if state:
             if state.idle_task and not state.idle_task.done():
                 state.idle_task.cancel()
+            if state.empty_task and not state.empty_task.done():
+                state.empty_task.cancel()
             if state.prefetch_task and not state.prefetch_task.done():
                 state.prefetch_task.cancel()
             state.queue.clear()
@@ -540,6 +544,26 @@ class Music(commands.Cog):
             else:
                 await interaction.followup.send(f"➕ Added **{tracks[0].title}** to the queue (`#{len(state.queue)}`).", ephemeral=True)
 
+    def _schedule_empty_disconnect(self, guild_id: int) -> None:
+        state = self._get_state(guild_id)
+        if state.empty_task and not state.empty_task.done():
+            state.empty_task.cancel()
+
+        async def _wait_and_leave() -> None:
+            await asyncio.sleep(EMPTY_VC_TIMEOUT_SEC)
+            guild = self.bot.get_guild(guild_id)
+            vc = guild.voice_client if guild else None
+            if isinstance(vc, discord.VoiceClient) and vc.is_connected():
+                if not any(not m.bot for m in vc.channel.members):
+                    await self._cleanup_guild(guild_id, vc)
+
+        state.empty_task = asyncio.create_task(_wait_and_leave())
+
+    def _cancel_empty_disconnect(self, guild_id: int) -> None:
+        state = self._states.get(guild_id)
+        if state and state.empty_task and not state.empty_task.done():
+            state.empty_task.cancel()
+
     @commands.Cog.listener()
     async def on_voice_state_update(
         self,
@@ -547,16 +571,39 @@ class Music(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
+        if member.bot:
+            return
         vc = member.guild.voice_client
         if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
             return
-        if before.channel == vc.channel and after.channel != vc.channel:
+        if after.channel == vc.channel:
+            self._cancel_empty_disconnect(member.guild.id)
+        elif before.channel == vc.channel and after.channel != vc.channel:
             if not any(not m.bot for m in vc.channel.members):
-                await self._cleanup_guild(member.guild.id, vc)
+                self._schedule_empty_disconnect(member.guild.id)
 
     # ------------------------------------------------------------------
     # Slash Commands
     # ------------------------------------------------------------------
+
+    @app_commands.command(name="connect", description="Connect Evermore to the voice channel you are currently in.")
+    @app_commands.guild_only()
+    async def connect(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        await interaction.response.defer(ephemeral=True)
+        vc, err = await self._ensure_vc(interaction.guild, interaction.user)
+        if not vc:
+            await interaction.followup.send(err or "Join a voice channel first!", ephemeral=True)
+            return
+        self._cancel_empty_disconnect(interaction.guild.id)
+        state = self._get_state(interaction.guild.id)
+        if interaction.channel and hasattr(interaction.channel, "send"):
+            state.text_channel = interaction.channel
+        await interaction.followup.send(
+            embed=make_embed("🎙️  Connected to Voice", f"Joined {vc.channel.mention} and ready to play!", discord.Color.teal()),
+            ephemeral=True,
+        )
 
     @app_commands.command(name="play", description="Play a song or playlist in your current voice channel.")
     @app_commands.describe(query="Song name or YouTube/SoundCloud URL")
@@ -717,6 +764,23 @@ class Music(commands.Cog):
     # ------------------------------------------------------------------
     # Prefix Commands
     # ------------------------------------------------------------------
+
+    @commands.command(name="connect", aliases=["join", "j"])
+    @commands.guild_only()
+    async def prefix_connect(self, ctx: commands.Context) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        vc, err = await self._ensure_vc(ctx.guild, ctx.author)
+        if not vc:
+            await ctx.reply(err or "Join a voice channel first!", delete_after=8, mention_author=False)
+            return
+        self._cancel_empty_disconnect(ctx.guild.id)
+        state = self._get_state(ctx.guild.id)
+        state.text_channel = ctx.channel
+        await ctx.reply(
+            embed=make_embed("🎙️  Connected to Voice", f"Joined {vc.channel.mention} and ready to play!", discord.Color.teal()),
+            mention_author=False,
+        )
 
     @commands.command(name="play", aliases=["p"])
     @commands.guild_only()
