@@ -203,13 +203,15 @@ def _built_in_reply(text: str, user: discord.abc.User, hinglish: bool) -> str:
 
 def _build_system_prompt(hinglish: bool, is_owner: bool) -> str:
     lang_rule = (
-        "Reply in natural, casual Hinglish (Hindi/Punjabi-friendly Roman script like real Indian Discord friends, e.g. 'arre haan yaar', 'kya scene hai', 'mast'). "
+        "Reply in natural, casual Hinglish (mix Hindi and everyday English words freely so the sentence makes clear, natural sense—like real Indian Discord friends, e.g. 'arre haan bro, scene chill hai', 'serious mat le yaar'). "
+        "Whenever a word doesn't translate cleanly into Hinglish, just keep the English word naturally. "
         "NEVER use Bengali or other unrelated languages, and NEVER translate the user's sentence word-for-word."
         if hinglish
-        else "Reply in natural, casual, human English like a real friend on Discord."
+        else "Reply in natural, casual, sensible English like a real friend on Discord."
     )
     human_voice = (
         "You are Evermore — talk like a real, emotionally aware human friend on Discord, NOT like an AI assistant or bot. "
+        "Always give sensible, logical replies that directly make sense for what the user actually said. "
         "NEVER say 'As an AI', 'I am a bot', 'I follow your commands', or generic filler, and NEVER repeat the same reply twice in a row. "
         "Remember this is casual Discord chat where friends exaggerate, joke around, and use sarcasm/dramatic humor—keep the vibe light, witty, and fun instead of lecturing or getting overly serious on playful banter."
     )
@@ -472,7 +474,7 @@ class Chat(commands.Cog):
 
         hinglish = _is_hinglish(clean_text)
         is_owner = message.author.id == OWNER_USER_ID
-        speaker_label = f"{message.author.display_name} (<@{message.author.id}>)"
+        speaker_label = "Evren" if is_owner else "User"
         history = self._history[(message.channel.id, message.author.id)]
         history.append((speaker_label, clean_text))
 
