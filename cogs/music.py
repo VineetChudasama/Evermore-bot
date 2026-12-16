@@ -27,6 +27,11 @@ except ImportError:
 FFMPEG_BEFORE_OPTS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 FFMPEG_OPTS = "-vn -threads 1"
 EMPTY_VC_TIMEOUT_SEC = 60
+PROGRESS_UPDATE_INTERVAL_SEC = 10
+
+ACCENT_PLAYING = discord.Color(0x9146FF)
+ACCENT_PAUSED = discord.Color(0x6C4ACB)
+ACCENT_IDLE = discord.Color(0x292442)
 
 YDL_SEARCH_OPTS = {
     "format": "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
@@ -184,11 +189,16 @@ class GuildMusicState:
     current: Track | None = None
     volume: float = 1.0
     loop_mode: str = "off"  # "off" | "track" | "queue"
+    shuffle_enabled: bool = False
+    started_at: float | None = None
+    paused_at: float | None = None
+    paused_total: float = 0.0
     panel_message: discord.Message | None = None
     text_channel: discord.abc.Messageable | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     empty_task: asyncio.Task | None = None
     prefetch_task: asyncio.Task | None = None
+    progress_task: asyncio.Task | None = None
 
 
 def _extract_sync(query: str, requester_id: int) -> list[Track]:
@@ -349,36 +359,147 @@ def _resolve_stream_sync(track: Track) -> Track:
     return track
 
 
+def _get_playback_position(state: GuildMusicState, vc: discord.VoiceClient | None) -> int:
+    """Compute current track elapsed playback position in seconds."""
+    if not state.current or state.started_at is None:
+        return 0
+    if state.paused_at is not None:
+        elapsed = state.paused_at - state.started_at - state.paused_total
+    else:
+        elapsed = time.monotonic() - state.started_at - state.paused_total
+    secs = max(0, int(elapsed))
+    if state.current.duration and state.current.duration > 0:
+        secs = min(secs, int(state.current.duration))
+    return secs
+
+
+def _build_progress_bar(elapsed: int, duration: int | None, width: int = 12) -> str:
+    """Render a clean Spotify-inspired Unicode progress bar with timestamps."""
+    if not duration or duration <= 0:
+        bar = "▰" * width
+        return f"{bar}\n`{_format_duration(elapsed)}`                 `LIVE`"
+    ratio = max(0.0, min(1.0, elapsed / duration))
+    filled = int(round(ratio * width))
+    if elapsed > 0 and filled == 0:
+        filled = 1
+    bar = ("▰" * filled) + ("▱" * (width - filled))
+    return f"{bar}\n`{_format_duration(elapsed)}`                 `{_format_duration(duration)}`"
+
+
 def _build_player_embed(state: GuildMusicState, vc: discord.VoiceClient | None) -> discord.Embed:
-    """Build the interactive Now Playing embed."""
+    """Build the Spotify-inspired dark-purple Now Playing embed."""
     track = state.current
     if not track:
-        return make_embed(
-            "🎵  Evermore Music Player",
-            "Nothing is currently playing. Use `/play` or click **➕ Add Song** below!",
-            discord.Color.blurple(),
+        embed = discord.Embed(
+            title="🎵 NOW PLAYING",
+            description="No track is currently playing.\nUse `/play` or click **➕ Add Song** below to start listening.",
+            color=ACCENT_IDLE,
         )
+        embed.add_field(name="✦ UP NEXT", value="Nothing queued.", inline=False)
+        embed.set_footer(text="Evermore Music • Auto-leaves after 1m when VC is empty")
+        return embed
 
     is_paused = bool(vc and vc.is_paused())
-    status_badge = "⏸️ **Paused**" if is_paused else "▶️ **Playing**"
-    loop_labels = {"off": "Off", "track": "🔂 Track", "queue": "🔁 Queue"}
-    up_next = f"`{state.queue[0].title[:55]}`" if state.queue else "*Queue is empty*"
+    elapsed = _get_playback_position(state, vc)
+    progress = _build_progress_bar(elapsed, track.duration)
+    loop_labels = {"off": "Off", "track": "Track", "queue": "Queue"}
 
-    embed = make_embed(
-        "🎵  Now Playing",
-        pad_lines(
-            f"**[{track.title}]({track.webpage_url})**",
-            f"🎤 **Artist:** {track.uploader}   •   ⏱️ **Duration:** `{_format_duration(track.duration)}`",
-            f"{status_badge}   •   🔊 **Volume:** `{int(state.volume * 100)}%`   •   🔁 **Loop:** `{loop_labels.get(state.loop_mode, 'Off')}`",
-            f"🙋 **Requested by:** <@{track.requester_id}>   •   📜 **Queue:** `{len(state.queue)}`",
-            f"⏭️ **Up Next:** {up_next}",
+    embed = discord.Embed(
+        title="⏸️ PAUSED" if is_paused else "🎵 NOW PLAYING",
+        description=(
+            f"**[{track.title}]({track.webpage_url})**\n"
+            f"{track.uploader}\n\n"
+            f"{progress}"
         ),
-        discord.Color.gold() if is_paused else discord.Color.teal(),
+        color=ACCENT_PAUSED if is_paused else ACCENT_PLAYING,
     )
     if track.thumbnail:
         embed.set_thumbnail(url=track.thumbnail)
-    embed.set_footer(text="Use the buttons below to control playback • Auto-leaves after 1m when VC is empty")
+
+    embed.add_field(name="🔊 Volume", value=f"`{int(round(state.volume * 100))}%`", inline=True)
+    embed.add_field(name="🔁 Loop", value=f"`{loop_labels.get(state.loop_mode, 'Off')}`", inline=True)
+    embed.add_field(name="🔀 Shuffle", value=f"`{'On' if state.shuffle_enabled else 'Off'}`", inline=True)
+
+    embed.add_field(name="👤 Requested by", value=f"<@{track.requester_id}>", inline=True)
+    embed.add_field(name="📋 Queue", value=f"`{len(state.queue)} song(s)`", inline=True)
+    ch_val = vc.channel.mention if (vc and vc.is_connected() and vc.channel) else "`Disconnected`"
+    embed.add_field(name="🎙️ Channel", value=ch_val, inline=True)
+
+    if state.queue:
+        nxt = state.queue[0]
+        up_next_val = f"**{nxt.title[:55]}** • {nxt.uploader} (`{_format_duration(nxt.duration)}`)"
+    else:
+        up_next_val = "Nothing queued."
+    embed.add_field(name="✦ UP NEXT", value=up_next_val, inline=False)
+
+    embed.set_footer(text="Evermore Music • Auto-leaves after 1m when VC is empty")
     return embed
+
+
+class QueueView(discord.ui.View):
+    """Ephemeral paginated queue viewer."""
+
+    PER_PAGE = 8
+
+    def __init__(self, state: GuildMusicState, page: int = 0) -> None:
+        super().__init__(timeout=120)
+        self.state = state
+        self.page = page
+        self._sync_buttons()
+
+    def _total_pages(self) -> int:
+        return max(1, (len(self.state.queue) + self.PER_PAGE - 1) // self.PER_PAGE)
+
+    def _sync_buttons(self) -> None:
+        total = self._total_pages()
+        self.page = max(0, min(self.page, total - 1))
+        self.btn_prev.disabled = self.page <= 0
+        self.btn_next.disabled = self.page >= total - 1
+
+    def build_embed(self) -> discord.Embed:
+        total = self._total_pages()
+        lines: list[str] = []
+        if self.state.current:
+            cur = self.state.current
+            lines.append(
+                f"🎵 **Now Playing**\n"
+                f"**[{cur.title[:65]}]({cur.webpage_url})** • {cur.uploader} "
+                f"(`{_format_duration(cur.duration)}`) — <@{cur.requester_id}>\n"
+            )
+        items = list(self.state.queue)
+        if items:
+            start = self.page * self.PER_PAGE
+            chunk = items[start : start + self.PER_PAGE]
+            lines.append("✦ **UP NEXT**")
+            for idx, tr in enumerate(chunk, start=start + 1):
+                lines.append(
+                    f"`{idx}.` **[{tr.title[:55]}]({tr.webpage_url})** • {tr.uploader} "
+                    f"(`{_format_duration(tr.duration)}`) — <@{tr.requester_id}>"
+                )
+        elif not self.state.current:
+            lines.append("The queue is currently empty. Use `/play` or **➕ Add Song** to add tracks!")
+        else:
+            lines.append("✦ **UP NEXT**\nNothing queued.")
+
+        embed = discord.Embed(
+            title=f"📋 Music Queue ({len(items)} upcoming)",
+            description="\n".join(lines),
+            color=ACCENT_PLAYING,
+        )
+        embed.set_footer(text=f"Page {self.page + 1}/{total}")
+        return embed
+
+    @discord.ui.button(emoji="◀", label="Prev", style=discord.ButtonStyle.secondary)
+    async def btn_prev(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.page = max(0, self.page - 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(emoji="▶", label="Next", style=discord.ButtonStyle.secondary)
+    async def btn_next(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.page = min(self._total_pages() - 1, self.page + 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
 
 class AddSongModal(discord.ui.Modal, title="Add Song to Queue"):
@@ -393,12 +514,15 @@ class AddSongModal(discord.ui.Modal, title="Add Song to Queue"):
 
 
 class MusicPlayerView(discord.ui.View):
-    """Interactive VC music player controls."""
+    """Spotify-inspired 3-row interactive VC music player controls."""
 
-    def __init__(self, cog: "Music", guild_id: int) -> None:
+    def __init__(self, cog: "Music", guild_id: int, is_paused: bool = False, shuffle_enabled: bool = False) -> None:
         super().__init__(timeout=None)
         self.cog = cog
         self.guild_id = guild_id
+        self.btn_toggle.emoji = "▶️" if is_paused else "⏸️"
+        self.btn_toggle.label = "Resume" if is_paused else "Pause"
+        self.btn_shuffle.style = discord.ButtonStyle.primary if shuffle_enabled else discord.ButtonStyle.secondary
 
     async def _check_same_vc(self, interaction: discord.Interaction) -> discord.VoiceClient | None:
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
@@ -415,23 +539,35 @@ class MusicPlayerView(discord.ui.View):
             return None
         return vc
 
-    @discord.ui.button(emoji="⏯️", label="Pause / Play", style=discord.ButtonStyle.primary, custom_id="evermore_music_toggle", row=0)
+    def _sync_view(self, state: GuildMusicState, vc: discord.VoiceClient | None) -> "MusicPlayerView":
+        return MusicPlayerView(
+            self.cog,
+            self.guild_id,
+            is_paused=bool(vc and vc.is_paused()),
+            shuffle_enabled=state.shuffle_enabled,
+        )
+
+    @discord.ui.button(emoji="⏸️", label="Pause", style=discord.ButtonStyle.primary, custom_id="evermore_music_toggle", row=0)
     async def btn_toggle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         vc = await self._check_same_vc(interaction)
         if not vc:
             return
+        state = self.cog._get_state(self.guild_id)
         if vc.is_paused():
             vc.resume()
-            msg = "▶️ Resumed playback."
+            if state.paused_at is not None:
+                state.paused_total += max(0.0, time.monotonic() - state.paused_at)
+                state.paused_at = None
         elif vc.is_playing():
             vc.pause()
-            msg = "⏸️ Paused playback."
+            state.paused_at = time.monotonic()
         else:
             await interaction.response.send_message("Nothing is currently playing.", ephemeral=True)
             return
-        state = self.cog._get_state(self.guild_id)
-        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
-        await interaction.followup.send(msg, ephemeral=True)
+        await interaction.response.edit_message(
+            embed=_build_player_embed(state, vc),
+            view=self._sync_view(state, vc),
+        )
 
     @discord.ui.button(emoji="⏭️", label="Skip", style=discord.ButtonStyle.secondary, custom_id="evermore_music_skip", row=0)
     async def btn_skip(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -453,12 +589,19 @@ class MusicPlayerView(discord.ui.View):
         if not vc:
             return
         state = self.cog._get_state(self.guild_id)
+        if state.progress_task and not state.progress_task.done():
+            state.progress_task.cancel()
         state.queue.clear()
         state.current = None
         state.loop_mode = "off"
+        state.started_at = None
+        state.paused_at = None
+        state.paused_total = 0.0
         vc.stop()
-        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
-        await interaction.followup.send("⏹️ Stopped playback and cleared the queue.", ephemeral=True)
+        await interaction.response.edit_message(
+            embed=_build_player_embed(state, vc),
+            view=self._sync_view(state, vc),
+        )
 
     @discord.ui.button(emoji="🔁", label="Loop", style=discord.ButtonStyle.secondary, custom_id="evermore_music_loop", row=0)
     async def btn_loop(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -468,8 +611,10 @@ class MusicPlayerView(discord.ui.View):
         state = self.cog._get_state(self.guild_id)
         order = ("off", "track", "queue")
         state.loop_mode = order[(order.index(state.loop_mode) + 1) % len(order)]
-        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
-        await interaction.followup.send(f"🔁 Loop mode set to **{state.loop_mode.title()}**.", ephemeral=True)
+        await interaction.response.edit_message(
+            embed=_build_player_embed(state, vc),
+            view=self._sync_view(state, vc),
+        )
 
     @discord.ui.button(emoji="🔀", label="Shuffle", style=discord.ButtonStyle.secondary, custom_id="evermore_music_shuffle", row=0)
     async def btn_shuffle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -477,16 +622,17 @@ class MusicPlayerView(discord.ui.View):
         if not vc:
             return
         state = self.cog._get_state(self.guild_id)
-        if len(state.queue) < 2:
-            await interaction.response.send_message("Need at least 2 queued tracks to shuffle.", ephemeral=True)
-            return
-        items = list(state.queue)
-        random.shuffle(items)
-        state.queue = deque(items)
-        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
-        await interaction.followup.send(f"🔀 Shuffled **{len(items)}** queued tracks.", ephemeral=True)
+        state.shuffle_enabled = not state.shuffle_enabled
+        if state.shuffle_enabled and len(state.queue) >= 2:
+            items = list(state.queue)
+            random.shuffle(items)
+            state.queue = deque(items)
+        await interaction.response.edit_message(
+            embed=_build_player_embed(state, vc),
+            view=self._sync_view(state, vc),
+        )
 
-    @discord.ui.button(emoji="🔉", label="-10%", style=discord.ButtonStyle.secondary, custom_id="evermore_music_voldown", row=1)
+    @discord.ui.button(emoji="🔉", label="Volume -", style=discord.ButtonStyle.secondary, custom_id="evermore_music_voldown", row=1)
     async def btn_voldown(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         vc = await self._check_same_vc(interaction)
         if not vc:
@@ -495,9 +641,12 @@ class MusicPlayerView(discord.ui.View):
         state.volume = max(0.1, round(state.volume - 0.1, 2))
         if isinstance(vc.source, discord.PCMVolumeTransformer):
             vc.source.volume = state.volume
-        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
+        await interaction.response.edit_message(
+            embed=_build_player_embed(state, vc),
+            view=self._sync_view(state, vc),
+        )
 
-    @discord.ui.button(emoji="🔊", label="+10%", style=discord.ButtonStyle.secondary, custom_id="evermore_music_volup", row=1)
+    @discord.ui.button(emoji="🔊", label="Volume +", style=discord.ButtonStyle.secondary, custom_id="evermore_music_volup", row=1)
     async def btn_volup(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         vc = await self._check_same_vc(interaction)
         if not vc:
@@ -506,12 +655,16 @@ class MusicPlayerView(discord.ui.View):
         state.volume = min(1.5, round(state.volume + 0.1, 2))
         if isinstance(vc.source, discord.PCMVolumeTransformer):
             vc.source.volume = state.volume
-        await interaction.response.edit_message(embed=_build_player_embed(state, vc), view=self)
+        await interaction.response.edit_message(
+            embed=_build_player_embed(state, vc),
+            view=self._sync_view(state, vc),
+        )
 
-    @discord.ui.button(emoji="📜", label="Queue", style=discord.ButtonStyle.secondary, custom_id="evermore_music_queue", row=1)
+    @discord.ui.button(emoji="📋", label="Queue", style=discord.ButtonStyle.secondary, custom_id="evermore_music_queue", row=1)
     async def btn_queue(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         state = self.cog._get_state(self.guild_id)
-        await interaction.response.send_message(embed=self.cog._build_queue_embed(state), ephemeral=True)
+        qv = QueueView(state)
+        await interaction.response.send_message(embed=qv.build_embed(), view=qv, ephemeral=True)
 
     @discord.ui.button(emoji="➕", label="Add Song", style=discord.ButtonStyle.success, custom_id="evermore_music_add", row=1)
     async def btn_add(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -519,13 +672,13 @@ class MusicPlayerView(discord.ui.View):
             return
         await interaction.response.send_modal(AddSongModal(self.cog))
 
-    @discord.ui.button(emoji="👋", label="Leave", style=discord.ButtonStyle.danger, custom_id="evermore_music_leave", row=1)
+    @discord.ui.button(emoji="🚪", label="Leave", style=discord.ButtonStyle.danger, custom_id="evermore_music_leave", row=2)
     async def btn_leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         vc = await self._check_same_vc(interaction)
         if not vc:
             return
         await self.cog._cleanup_guild(self.guild_id, vc)
-        await interaction.response.send_message("👋 Disconnected from voice channel.", ephemeral=True)
+        await interaction.response.send_message("🚪 Disconnected from voice channel.", ephemeral=True)
 
 
 class Music(commands.Cog):
@@ -566,6 +719,8 @@ class Music(commands.Cog):
     async def _cleanup_guild(self, guild_id: int, vc: discord.VoiceClient | None = None) -> None:
         state = self._states.get(guild_id)
         if state:
+            if state.progress_task and not state.progress_task.done():
+                state.progress_task.cancel()
             if state.empty_task and not state.empty_task.done():
                 state.empty_task.cancel()
             if state.prefetch_task and not state.prefetch_task.done():
@@ -573,6 +728,10 @@ class Music(commands.Cog):
             state.queue.clear()
             state.current = None
             state.loop_mode = "off"
+            state.shuffle_enabled = False
+            state.started_at = None
+            state.paused_at = None
+            state.paused_total = 0.0
             if state.panel_message:
                 try:
                     await state.panel_message.edit(embed=_build_player_embed(state, None), view=None)
@@ -584,6 +743,46 @@ class Music(commands.Cog):
                 await vc.disconnect(force=True)
             except discord.HTTPException:
                 pass
+
+    def _start_progress_loop(self, guild_id: int) -> None:
+        state = self._get_state(guild_id)
+        if state.progress_task and not state.progress_task.done():
+            state.progress_task.cancel()
+
+        async def _tick() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(PROGRESS_UPDATE_INTERVAL_SEC)
+                    guild = self.bot.get_guild(guild_id)
+                    vc = guild.voice_client if guild else None
+                    if (
+                        not state.current
+                        or not state.panel_message
+                        or not isinstance(vc, discord.VoiceClient)
+                        or not vc.is_connected()
+                    ):
+                        break
+                    if vc.is_paused() or not vc.is_playing():
+                        continue
+                    try:
+                        await state.panel_message.edit(
+                            embed=_build_player_embed(state, vc),
+                            view=MusicPlayerView(
+                                self,
+                                guild_id,
+                                is_paused=vc.is_paused(),
+                                shuffle_enabled=state.shuffle_enabled,
+                            ),
+                        )
+                    except discord.NotFound:
+                        state.panel_message = None
+                        break
+                    except discord.HTTPException:
+                        pass
+            except asyncio.CancelledError:
+                pass
+
+        state.progress_task = asyncio.create_task(_tick())
 
     async def _prefetch_next(self, state: GuildMusicState) -> None:
         if not state.queue:
@@ -616,7 +815,12 @@ class Music(commands.Cog):
                     state.current.stream_url = None
                     state.queue.append(state.current)
                 if not state.queue:
+                    if state.progress_task and not state.progress_task.done():
+                        state.progress_task.cancel()
                     state.current = None
+                    state.started_at = None
+                    state.paused_at = None
+                    state.paused_total = 0.0
                     await self._update_panel(state, vc)
                     return
                 next_track = state.queue.popleft()
@@ -750,7 +954,11 @@ class Music(commands.Cog):
                 state.current = None
                 return
 
+            state.started_at = time.monotonic()
+            state.paused_at = None
+            state.paused_total = 0.0
             await self._update_panel(state, vc)
+            self._start_progress_loop(guild_id)
 
             if state.prefetch_task and not state.prefetch_task.done():
                 state.prefetch_task.cancel()
@@ -758,7 +966,12 @@ class Music(commands.Cog):
 
     async def _update_panel(self, state: GuildMusicState, vc: discord.VoiceClient | None) -> None:
         embed = _build_player_embed(state, vc)
-        view = MusicPlayerView(self, state.guild_id)
+        view = MusicPlayerView(
+            self,
+            state.guild_id,
+            is_paused=bool(vc and vc.is_paused()),
+            shuffle_enabled=state.shuffle_enabled,
+        )
         if state.panel_message:
             try:
                 await state.panel_message.edit(embed=embed, view=view)
@@ -905,9 +1118,11 @@ class Music(commands.Cog):
         if not interaction.guild:
             return
         vc = interaction.guild.voice_client
+        state = self._get_state(interaction.guild.id)
         if isinstance(vc, discord.VoiceClient) and vc.is_playing():
             vc.pause()
-            await self._update_panel(self._get_state(interaction.guild.id), vc)
+            state.paused_at = time.monotonic()
+            await self._update_panel(state, vc)
             await interaction.response.send_message("⏸️ Playback paused.", ephemeral=True)
         else:
             await interaction.response.send_message("Nothing is playing.", ephemeral=True)
@@ -918,9 +1133,13 @@ class Music(commands.Cog):
         if not interaction.guild:
             return
         vc = interaction.guild.voice_client
+        state = self._get_state(interaction.guild.id)
         if isinstance(vc, discord.VoiceClient) and vc.is_paused():
             vc.resume()
-            await self._update_panel(self._get_state(interaction.guild.id), vc)
+            if state.paused_at is not None:
+                state.paused_total += max(0.0, time.monotonic() - state.paused_at)
+                state.paused_at = None
+            await self._update_panel(state, vc)
             await interaction.response.send_message("▶️ Playback resumed.", ephemeral=True)
         else:
             await interaction.response.send_message("Playback is not paused.", ephemeral=True)
@@ -972,7 +1191,8 @@ class Music(commands.Cog):
     async def queue(self, interaction: discord.Interaction) -> None:
         if not interaction.guild:
             return
-        await interaction.response.send_message(embed=self._build_queue_embed(self._get_state(interaction.guild.id)), ephemeral=True)
+        qv = QueueView(self._get_state(interaction.guild.id))
+        await interaction.response.send_message(embed=qv.build_embed(), view=qv, ephemeral=True)
 
     @app_commands.command(name="nowplaying", description="Show the interactive music player panel.")
     @app_commands.guild_only()
@@ -981,7 +1201,13 @@ class Music(commands.Cog):
             return
         state = self._get_state(interaction.guild.id)
         vc = interaction.guild.voice_client if isinstance(interaction.guild.voice_client, discord.VoiceClient) else None
-        await interaction.response.send_message(embed=_build_player_embed(state, vc), view=MusicPlayerView(self, interaction.guild.id))
+        view = MusicPlayerView(
+            self,
+            interaction.guild.id,
+            is_paused=bool(vc and vc.is_paused()),
+            shuffle_enabled=state.shuffle_enabled,
+        )
+        await interaction.response.send_message(embed=_build_player_embed(state, vc), view=view)
         state.panel_message = await interaction.original_response()
 
     @app_commands.command(name="volume", description="Set playback volume (10-150%).")
@@ -1126,9 +1352,11 @@ class Music(commands.Cog):
         if not ctx.guild:
             return
         vc = ctx.guild.voice_client
+        state = self._get_state(ctx.guild.id)
         if isinstance(vc, discord.VoiceClient) and vc.is_playing():
             vc.pause()
-            await self._update_panel(self._get_state(ctx.guild.id), vc)
+            state.paused_at = time.monotonic()
+            await self._update_panel(state, vc)
             await ctx.reply("⏸️ Paused.", delete_after=5, mention_author=False)
 
     @commands.command(name="resume")
@@ -1137,9 +1365,13 @@ class Music(commands.Cog):
         if not ctx.guild:
             return
         vc = ctx.guild.voice_client
+        state = self._get_state(ctx.guild.id)
         if isinstance(vc, discord.VoiceClient) and vc.is_paused():
             vc.resume()
-            await self._update_panel(self._get_state(ctx.guild.id), vc)
+            if state.paused_at is not None:
+                state.paused_total += max(0.0, time.monotonic() - state.paused_at)
+                state.paused_at = None
+            await self._update_panel(state, vc)
             await ctx.reply("▶️ Resumed.", delete_after=5, mention_author=False)
 
     @commands.command(name="stop")
@@ -1172,7 +1404,8 @@ class Music(commands.Cog):
     async def prefix_queue(self, ctx: commands.Context) -> None:
         if not ctx.guild:
             return
-        await ctx.reply(embed=self._build_queue_embed(self._get_state(ctx.guild.id)), mention_author=False)
+        qv = QueueView(self._get_state(ctx.guild.id))
+        await ctx.reply(embed=qv.build_embed(), view=qv, mention_author=False)
 
     @commands.command(name="nowplaying", aliases=["np"])
     @commands.guild_only()
@@ -1181,7 +1414,13 @@ class Music(commands.Cog):
             return
         state = self._get_state(ctx.guild.id)
         vc = ctx.guild.voice_client if isinstance(ctx.guild.voice_client, discord.VoiceClient) else None
-        state.panel_message = await ctx.reply(embed=_build_player_embed(state, vc), view=MusicPlayerView(self, ctx.guild.id), mention_author=False)
+        view = MusicPlayerView(
+            self,
+            ctx.guild.id,
+            is_paused=bool(vc and vc.is_paused()),
+            shuffle_enabled=state.shuffle_enabled,
+        )
+        state.panel_message = await ctx.reply(embed=_build_player_embed(state, vc), view=view, mention_author=False)
 
     @commands.command(name="volume", aliases=["vol"])
     @commands.guild_only()
