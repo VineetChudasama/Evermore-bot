@@ -815,7 +815,7 @@ class Music(commands.Cog):
             await self._cleanup_guild(ctx.guild.id, vc)
             await ctx.reply("👋 Disconnected.", delete_after=5, mention_author=False)
 
-    @commands.command(name="queue", aliases=["q"])
+    @commands.command(name="queue", aliases=["mq", "mqueue"])
     @commands.guild_only()
     async def prefix_queue(self, ctx: commands.Context) -> None:
         if not ctx.guild:
