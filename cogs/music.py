@@ -646,7 +646,7 @@ class Music(commands.Cog):
             started_at = time.monotonic()
 
             try:
-                _ensure_opus_loaded()
+                opus_ok = _ensure_opus_loaded()
                 use_opus_copy = (
                     abs(state.volume - 1.0) < 0.01
                     and next_track.local_path is not None
@@ -664,6 +664,21 @@ class Music(commands.Cog):
                     buffered_source = BufferedAudioSource(raw_source)
                     await asyncio.to_thread(buffered_source.prime)
                     source: discord.AudioSource = buffered_source
+                elif not opus_ok:
+                    opus_opts = "-vn -threads 1"
+                    if abs(state.volume - 1.0) >= 0.01:
+                        opus_opts = f"{opus_opts} -af volume={state.volume}"
+                    raw_source = discord.FFmpegOpusAudio(
+                        audio_target,
+                        bitrate=128,
+                        executable=self._ffmpeg_exe,
+                        before_options=before_opts,
+                        options=opus_opts,
+                        stderr=stderr_file,
+                    )
+                    buffered_source = BufferedAudioSource(raw_source)
+                    await asyncio.to_thread(buffered_source.prime)
+                    source = buffered_source
                 else:
                     raw_source = discord.FFmpegPCMAudio(
                         audio_target,
