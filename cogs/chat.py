@@ -34,14 +34,27 @@ AT_ID_RE = re.compile(r"(?<!<)@(\d{17,20})\b")
 
 
 PLACEHOLDER_MENTION_RE = re.compile(r"<@!?USER_ID>|@USER_ID|\{USER_ID\}", re.IGNORECASE)
+USER_MENTION_RE = re.compile(r"<@!?(\d+)>")
 
 
-def _fix_mentions(text: str, author_id: int | None = None) -> str:
-    """Ensure any Discord user IDs or placeholders in the reply are formatted as <@ID>."""
+def _fix_mentions(
+    text: str,
+    author_id: int | None = None,
+    allowed_ids: set[int] | None = None,
+) -> str:
+    """Ensure any Discord user IDs or placeholders in the reply only mention allowed users."""
     replacement = f"<@{author_id}>" if author_id else ""
     text = PLACEHOLDER_MENTION_RE.sub(replacement, text).strip()
     text = AT_ID_RE.sub(r"<@\1>", text)
-    return BARE_ID_RE.sub(r"<@\1>", text)
+    text = BARE_ID_RE.sub(r"<@\1>", text)
+    if allowed_ids is not None:
+        def _filter_mention(match: re.Match[str]) -> str:
+            uid = int(match.group(1))
+            if uid in allowed_ids:
+                return f"<@{uid}>"
+            return replacement
+        text = USER_MENTION_RE.sub(_filter_mention, text)
+    return re.sub(r"\s{2,}", " ", text).strip()
 
 
 def _is_hinglish(text: str) -> bool:
@@ -504,7 +517,10 @@ class Chat(commands.Cog):
                 reply = await _generate_ai_reply([(speaker_label, clean_text)], hinglish, is_owner)
             if not reply:
                 reply = _built_in_reply(clean_text, message.author, hinglish)
-            reply = _fix_mentions(reply, author_id=message.author.id)
+            allowed_ids = {message.author.id} | {m.id for m in message.mentions if m.id != self.bot.user.id}
+            if not is_owner:
+                allowed_ids.discard(OWNER_USER_ID)
+            reply = _fix_mentions(reply, author_id=message.author.id, allowed_ids=allowed_ids)
             if not is_owner:
                 reply = reply.replace(f"<@{OWNER_USER_ID}>", "Evren").replace(f"<@!{OWNER_USER_ID}>", "Evren")
 
