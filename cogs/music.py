@@ -69,11 +69,24 @@ def _ydl_opts_with_cookies(opts: dict) -> dict:
 
 
 def _get_ffmpeg_exe() -> str:
-    """Return system ffmpeg or bundled imageio-ffmpeg binary."""
+    """Return system ffmpeg or bundled imageio-ffmpeg binary (auto-installing only if missing and disk allows)."""
     if sys_ff := shutil.which("ffmpeg"):
         return sys_ff
     if imageio_ffmpeg is not None:
         return imageio_ffmpeg.get_ffmpeg_exe()
+    try:
+        if shutil.disk_usage(tempfile.gettempdir()).free > 150 * 1024 * 1024:
+            import subprocess
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "imageio-ffmpeg"],
+                check=True,
+                timeout=120,
+            )
+            import importlib
+            mod = importlib.import_module("imageio_ffmpeg")
+            return mod.get_ffmpeg_exe()
+    except Exception:
+        pass
     return "ffmpeg"
 
 
