@@ -460,9 +460,11 @@ class Music(commands.Cog):
                 except Exception:
                     continue
 
-        scored.sort(key=lambda item: item[0])
-        if scored:
-            return [(uri, pw) for _, uri, pw in scored[:3]]
+        sc_capable = [item for item in scored if not item[0][0]]
+        pool_list = sc_capable if sc_capable else scored
+        pool_list.sort(key=lambda item: item[0])
+        if pool_list:
+            return [(uri, pw) for _, uri, pw in pool_list[:3]]
         return DEFAULT_LAVALINK_NODES
 
     async def _connect_lavalink_nodes(self) -> None:
@@ -715,6 +717,35 @@ class Music(commands.Cog):
                     return
             except Exception:
                 pass
+
+            # If current node failed completely, switch VC player to another connected node and retry
+            other_nodes = sorted(
+                (n for n in wavelink.Pool.nodes.values() if n.status == wavelink.NodeStatus.CONNECTED and n != player.node),
+                key=lambda n: n.identifier,
+            )
+            if other_nodes and player.channel:
+                ch = player.channel
+                for alt_node in other_nodes:
+                    try:
+                        res = await wavelink.Playable.search(clean_title, source=wavelink.TrackSource.SoundCloud, node=alt_node)
+                        if not res or isinstance(res, wavelink.Playlist):
+                            res = await wavelink.Playable.search(clean_title, source=wavelink.TrackSource.YouTubeMusic, node=alt_node)
+                        if res and not isinstance(res, wavelink.Playlist):
+                            await player.disconnect()
+                            new_player = await ch.connect(
+                                cls=lambda c, vc_ch, _n=alt_node: wavelink.Player(c, vc_ch, nodes=[_n]),  # type: ignore[arg-type]
+                                self_deaf=True,
+                            )
+                            new_player.autoplay = wavelink.AutoPlayMode.disabled
+                            fb_track = _playable_to_track(res[0], cur.requester_id)
+                            fb_track.fallback_tried = True
+                            state.current = fb_track
+                            await new_player.play(fb_track.playable, volume=int(round(state.volume * 100)))  # type: ignore[arg-type]
+                            await self._update_panel(state, new_player)
+                            return
+                    except Exception:
+                        continue
+
             if state.text_channel:
                 try:
                     await state.text_channel.send(
@@ -761,7 +792,17 @@ class Music(commands.Cog):
                 return None, f"Join {player.channel.mention} to add songs to the queue!"
             return player, None
         try:
-            player = await target_vc.connect(cls=wavelink.Player, self_deaf=True)
+            ordered_nodes = sorted(
+                (n for n in wavelink.Pool.nodes.values() if n.status == wavelink.NodeStatus.CONNECTED),
+                key=lambda n: n.identifier,
+            )
+            if ordered_nodes:
+                player = await target_vc.connect(
+                    cls=lambda c, vc_ch: wavelink.Player(c, vc_ch, nodes=ordered_nodes),  # type: ignore[arg-type]
+                    self_deaf=True,
+                )
+            else:
+                player = await target_vc.connect(cls=wavelink.Player, self_deaf=True)
             player.autoplay = wavelink.AutoPlayMode.disabled
             return player, None
         except Exception as exc:
