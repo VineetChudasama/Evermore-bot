@@ -49,6 +49,7 @@ class Track:
     uploader: str = "Unknown"
     thumbnail: str | None = None
     playable: wavelink.Playable | None = None
+    fallback_tried: bool = False
 
 
 @dataclass
@@ -429,7 +430,7 @@ class Music(commands.Cog):
         except Exception:
             pass
 
-        scored: list[tuple[tuple[bool, float, int, float], str, str]] = []
+        scored: list[tuple[tuple[bool, bool, float, int, float], str, str]] = []
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
             for uri, pw in candidates[:12]:
                 try:
@@ -440,12 +441,21 @@ class Music(commands.Cog):
                     latency = time.monotonic() - t0
                     playing_players = 0
                     lava_load = 0.0
+                    sc_ok = False
                     async with session.get(f"{uri}/v4/stats", headers={"Authorization": pw}) as sresp:
                         if sresp.status == 200:
                             st = await sresp.json()
                             playing_players = int(st.get("playingPlayers") or 0)
                             lava_load = float((st.get("cpu") or {}).get("lavalinkLoad") or 0.0)
-                    score = (playing_players >= 200, round(lava_load, 2), playing_players, latency)
+                    async with session.get(
+                        f"{uri}/v4/loadtracks",
+                        params={"identifier": "scsearch:love"},
+                        headers={"Authorization": pw},
+                    ) as sc_resp:
+                        if sc_resp.status == 200:
+                            sc_data = await sc_resp.json()
+                            sc_ok = sc_data.get("loadType") == "search"
+                    score = (not sc_ok, playing_players >= 200, round(lava_load, 2), playing_players, latency)
                     scored.append((score, uri, pw))
                 except Exception:
                     continue
@@ -587,13 +597,21 @@ class Music(commands.Cog):
                 tracks.append(resolved)
         return tracks
 
-    async def _search_tracks(self, query: str, requester_id: int) -> list[Track]:
-        """Search across all connected Lavalink nodes (YouTubeMusic/YouTube/SoundCloud + playlist RSS fallback)."""
+    async def _search_tracks(
+        self,
+        query: str,
+        requester_id: int,
+        preferred_node: wavelink.Node | None = None,
+    ) -> list[Track]:
+        """Search across connected Lavalink nodes (preferring player's node)."""
         is_url = query.startswith(("http://", "https://"))
         sources = [None] if is_url else [wavelink.TrackSource.YouTubeMusic, wavelink.TrackSource.YouTube, wavelink.TrackSource.SoundCloud]
         connected_nodes = [n for n in wavelink.Pool.nodes.values() if n.status == wavelink.NodeStatus.CONNECTED]
         if not connected_nodes:
             connected_nodes = list(wavelink.Pool.nodes.values())
+        if preferred_node and preferred_node in connected_nodes:
+            connected_nodes.remove(preferred_node)
+            connected_nodes.insert(0, preferred_node)
         last_exc: Exception | None = None
 
         for src in sources:
@@ -668,12 +686,43 @@ class Music(commands.Cog):
             self._start_progress_loop(guild_id)
 
     @commands.Cog.listener()
+    async def on_wavelink_track_exception(self, payload: wavelink.TrackExceptionEventPayload) -> None:
+        player = payload.player
+        if not player or not player.guild:
+            return
+        print(f"[Music Track Exception] guild={player.guild.id} node={player.node.identifier}: {payload.exception}")
+
+    @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload) -> None:
         player = payload.player
         if not player or not player.guild:
             return
         if payload.reason in ("replaced", "stopped", "cleanup"):
             return
+        state = self._get_state(player.guild.id)
+        if payload.reason == "loadFailed" and state.current and not state.current.fallback_tried:
+            cur = state.current
+            cur.fallback_tried = True
+            clean_title = re.sub(r"\s*[\(\[].*?[\)\]]", "", cur.title).split("|")[0].strip() or cur.title
+            try:
+                res = await wavelink.Playable.search(clean_title, source=wavelink.TrackSource.SoundCloud, node=player.node)
+                if res and not isinstance(res, wavelink.Playlist):
+                    fb_track = _playable_to_track(res[0], cur.requester_id)
+                    fb_track.fallback_tried = True
+                    state.current = fb_track
+                    await player.play(fb_track.playable, volume=int(round(state.volume * 100)))  # type: ignore[arg-type]
+                    await self._update_panel(state, player)
+                    return
+            except Exception:
+                pass
+            if state.text_channel:
+                try:
+                    await state.text_channel.send(
+                        f"⚠️ Could not stream **{cur.title}** on `{player.node.identifier}` — skipping.",
+                        delete_after=10,
+                    )
+                except discord.HTTPException:
+                    pass
         await self._play_next(player.guild.id)
 
     async def _update_panel(self, state: GuildMusicState, player: wavelink.Player | None) -> None:
@@ -736,7 +785,7 @@ class Music(commands.Cog):
             state.text_channel = interaction.channel
 
         try:
-            tracks = await self._search_tracks(query, interaction.user.id)
+            tracks = await self._search_tracks(query, interaction.user.id, preferred_node=player.node)
         except Exception as exc:
             await interaction.followup.send(f"Could not load `{query}`: `{exc}`", ephemeral=True)
             return
@@ -1025,7 +1074,7 @@ class Music(commands.Cog):
 
         async with ctx.typing():
             try:
-                tracks = await self._search_tracks(query, ctx.author.id)
+                tracks = await self._search_tracks(query, ctx.author.id, preferred_node=player.node)
             except Exception as exc:
                 await ctx.reply(f"Could not load `{query}`: `{exc}`", delete_after=10, mention_author=False)
                 return
