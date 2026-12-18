@@ -5,6 +5,9 @@ from collections import deque
 from dataclasses import dataclass, field
 import os
 import random
+import re
+import time
+import xml.etree.ElementTree as ET
 import aiohttp
 import discord
 from discord import app_commands
@@ -402,7 +405,7 @@ class Music(commands.Cog):
             self._nodes_task.cancel()
 
     async def _discover_node_configs(self) -> list[tuple[str, str]]:
-        """Return custom env node if set, otherwise probe live public v4 SSL nodes."""
+        """Return custom env node if set, otherwise probe & rank live v4 SSL nodes by lowest load."""
         env_uri = os.getenv("LAVALINK_URI", "").strip()
         env_pw = os.getenv("LAVALINK_PASSWORD", "").strip()
         if env_uri and env_pw:
@@ -420,25 +423,37 @@ class Music(commands.Cog):
                                 port = item.get("port", 443)
                                 pw = item.get("password")
                                 if host and pw:
-                                    uri = f"https://{host}:{port}"
-                                    pair = (uri, pw)
+                                    pair = (f"https://{host}:{port}", pw)
                                     if pair not in candidates:
                                         candidates.append(pair)
         except Exception:
             pass
 
-        healthy: list[tuple[str, str]] = []
+        scored: list[tuple[tuple[bool, float, int, float], str, str]] = []
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
-            for uri, pw in candidates[:8]:
+            for uri, pw in candidates[:12]:
                 try:
+                    t0 = time.monotonic()
                     async with session.get(f"{uri}/v4/info", headers={"Authorization": pw}) as resp:
-                        if resp.status == 200:
-                            healthy.append((uri, pw))
-                            if len(healthy) >= 3:
-                                break
+                        if resp.status != 200:
+                            continue
+                    latency = time.monotonic() - t0
+                    playing_players = 0
+                    lava_load = 0.0
+                    async with session.get(f"{uri}/v4/stats", headers={"Authorization": pw}) as sresp:
+                        if sresp.status == 200:
+                            st = await sresp.json()
+                            playing_players = int(st.get("playingPlayers") or 0)
+                            lava_load = float((st.get("cpu") or {}).get("lavalinkLoad") or 0.0)
+                    score = (playing_players >= 200, round(lava_load, 2), playing_players, latency)
+                    scored.append((score, uri, pw))
                 except Exception:
                     continue
-        return healthy or DEFAULT_LAVALINK_NODES
+
+        scored.sort(key=lambda item: item[0])
+        if scored:
+            return [(uri, pw) for _, uri, pw in scored[:3]]
+        return DEFAULT_LAVALINK_NODES
 
     async def _connect_lavalink_nodes(self) -> None:
         await self.bot.wait_until_ready()
@@ -529,23 +544,79 @@ class Music(commands.Cog):
 
         state.progress_task = asyncio.create_task(_tick())
 
+    async def _yt_playlist_rss_fallback(self, query: str, requester_id: int, nodes: list[wavelink.Node]) -> list[Track]:
+        """Fallback for YouTube playlist URLs when Lavalink playlist loading fails."""
+        m = re.search(r"[?&]list=([A-Za-z0-9_-]+)", query)
+        if not m:
+            return []
+        list_id = m.group(1)
+        entries: list[tuple[str, str]] = []
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
+                async with session.get(f"https://www.youtube.com/feeds/videos.xml?playlist_id={list_id}") as resp:
+                    if resp.status != 200:
+                        return []
+                    xml_text = await resp.text()
+            root = ET.fromstring(xml_text)
+            ns = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+            for entry in root.findall("atom:entry", ns)[:25]:
+                vid_el = entry.find("yt:videoId", ns)
+                title_el = entry.find("atom:title", ns)
+                if vid_el is not None and vid_el.text:
+                    entries.append((f"https://www.youtube.com/watch?v={vid_el.text.strip()}", (title_el.text or "").strip() if title_el is not None else ""))
+        except Exception:
+            return []
+
+        tracks: list[Track] = []
+        for url, title in entries:
+            resolved: Track | None = None
+            for node in nodes:
+                for q, src in ((url, None), (title, wavelink.TrackSource.YouTubeMusic), (title, wavelink.TrackSource.SoundCloud)):
+                    if not q:
+                        continue
+                    try:
+                        res = await wavelink.Playable.search(q, node=node) if src is None else await wavelink.Playable.search(q, source=src, node=node)
+                        if res and not isinstance(res, wavelink.Playlist):
+                            resolved = _playable_to_track(res[0], requester_id)
+                            break
+                    except Exception:
+                        continue
+                if resolved:
+                    break
+            if resolved:
+                tracks.append(resolved)
+        return tracks
+
     async def _search_tracks(self, query: str, requester_id: int) -> list[Track]:
-        """Search via Lavalink (YouTubeMusic/URL first, SoundCloud fallback)."""
+        """Search across all connected Lavalink nodes (YouTubeMusic/YouTube/SoundCloud + playlist RSS fallback)."""
         is_url = query.startswith(("http://", "https://"))
         sources = [None] if is_url else [wavelink.TrackSource.YouTubeMusic, wavelink.TrackSource.YouTube, wavelink.TrackSource.SoundCloud]
+        connected_nodes = [n for n in wavelink.Pool.nodes.values() if n.status == wavelink.NodeStatus.CONNECTED]
+        if not connected_nodes:
+            connected_nodes = list(wavelink.Pool.nodes.values())
         last_exc: Exception | None = None
 
         for src in sources:
-            try:
-                results = await wavelink.Playable.search(query) if src is None else await wavelink.Playable.search(query, source=src)
-            except Exception as exc:
-                last_exc = exc
-                continue
-            if not results:
-                continue
-            if isinstance(results, wavelink.Playlist):
-                return [_playable_to_track(p, requester_id) for p in results.tracks[:50]]
-            return [_playable_to_track(results[0], requester_id)]
+            for node in connected_nodes:
+                try:
+                    results = (
+                        await wavelink.Playable.search(query, node=node)
+                        if src is None
+                        else await wavelink.Playable.search(query, source=src, node=node)
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+                if not results:
+                    continue
+                if isinstance(results, wavelink.Playlist):
+                    return [_playable_to_track(p, requester_id) for p in results.tracks[:50]]
+                return [_playable_to_track(results[0], requester_id)]
+
+        if is_url and "list=" in query and connected_nodes:
+            rss_tracks = await self._yt_playlist_rss_fallback(query, requester_id, connected_nodes)
+            if rss_tracks:
+                return rss_tracks
 
         if last_exc:
             raise last_exc
