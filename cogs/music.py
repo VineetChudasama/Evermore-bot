@@ -21,6 +21,7 @@ PROGRESS_UPDATE_INTERVAL_SEC = 10
 ACCENT_PLAYING = discord.Color(0x9146FF)
 ACCENT_PAUSED = discord.Color(0x6C4ACB)
 ACCENT_IDLE = discord.Color(0x292442)
+VC_STATUS_EMOJI = "<a:Madira_musicvibe:1584579687588298883>"
 
 DEFAULT_LAVALINK_NODES: list[tuple[str, str]] = [
     ("https://lavalinkv4.serenetia.com:443", "https://seretia.link/discord"),
@@ -65,6 +66,7 @@ class GuildMusicState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     empty_task: asyncio.Task | None = None
     progress_task: asyncio.Task | None = None
+    last_vc_status: str | None = None
 
 
 def _playable_to_track(playable: wavelink.Playable, requester_id: int) -> Track:
@@ -282,6 +284,7 @@ class MusicPlayerView(discord.ui.View):
             embed=_build_player_embed(state, player),
             view=self._sync_view(state, player),
         )
+        await self.cog._update_vc_status(state, player)
 
     @discord.ui.button(emoji="⏭️", label="Skip", style=discord.ButtonStyle.secondary, custom_id="evermore_music_skip", row=0)
     async def btn_skip(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -313,6 +316,8 @@ class MusicPlayerView(discord.ui.View):
             embed=_build_player_embed(state, player),
             view=self._sync_view(state, player),
         )
+        await self.cog._update_vc_status(state, player)
+        await self.cog._update_vc_status(state, player)
 
     @discord.ui.button(emoji="🔁", label="Loop", style=discord.ButtonStyle.secondary, custom_id="evermore_music_loop", row=0)
     async def btn_loop(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -326,6 +331,7 @@ class MusicPlayerView(discord.ui.View):
             embed=_build_player_embed(state, player),
             view=self._sync_view(state, player),
         )
+        await self.cog._update_vc_status(state, player)
 
     @discord.ui.button(emoji="🔀", label="Shuffle", style=discord.ButtonStyle.secondary, custom_id="evermore_music_shuffle", row=0)
     async def btn_shuffle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -342,6 +348,7 @@ class MusicPlayerView(discord.ui.View):
             embed=_build_player_embed(state, player),
             view=self._sync_view(state, player),
         )
+        await self.cog._update_vc_status(state, player)
 
     @discord.ui.button(emoji="🔉", label="Volume -", style=discord.ButtonStyle.secondary, custom_id="evermore_music_voldown", row=1)
     async def btn_voldown(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -355,6 +362,7 @@ class MusicPlayerView(discord.ui.View):
             embed=_build_player_embed(state, player),
             view=self._sync_view(state, player),
         )
+        await self.cog._update_vc_status(state, player)
 
     @discord.ui.button(emoji="🔊", label="Volume +", style=discord.ButtonStyle.secondary, custom_id="evermore_music_volup", row=1)
     async def btn_volup(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -368,6 +376,7 @@ class MusicPlayerView(discord.ui.View):
             embed=_build_player_embed(state, player),
             view=self._sync_view(state, player),
         )
+        await self.cog._update_vc_status(state, player)
 
     @discord.ui.button(emoji="📋", label="Queue", style=discord.ButtonStyle.secondary, custom_id="evermore_music_queue", row=1)
     async def btn_queue(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -513,6 +522,7 @@ class Music(commands.Cog):
             state.current = None
             state.loop_mode = "off"
             state.shuffle_enabled = False
+            await self._update_vc_status(state, player)
             if state.panel_message:
                 try:
                     await state.panel_message.edit(embed=_build_player_embed(state, None), view=None)
@@ -802,7 +812,27 @@ class Music(commands.Cog):
                     pass
         await self._play_next(player.guild.id)
 
+    async def _update_vc_status(self, state: GuildMusicState, player: wavelink.Player | None) -> None:
+        if not player or not player.connected or not player.channel:
+            return
+        if state.current:
+            status_label = "Paused" if player.paused else "Playing"
+            text = f"{VC_STATUS_EMOJI} {status_label}: {state.current.title}"[:490]
+        else:
+            text = ""
+        if state.last_vc_status == text:
+            return
+        state.last_vc_status = text
+        try:
+            await self.bot.http.request(
+                discord.http.Route("PUT", "/channels/{channel_id}/voice-status", channel_id=player.channel.id),
+                json={"status": text},
+            )
+        except discord.HTTPException:
+            pass
+
     async def _update_panel(self, state: GuildMusicState, player: wavelink.Player | None) -> None:
+        await self._update_vc_status(state, player)
         embed = _build_player_embed(state, player)
         view = MusicPlayerView(
             self,
