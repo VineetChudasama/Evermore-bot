@@ -642,6 +642,16 @@ class Music(commands.Cog):
                     return [_playable_to_track(p, requester_id) for p in results.tracks[:50]]
                 return [_playable_to_track(results[0], requester_id)]
 
+        if not is_url:
+            for node in connected_nodes:
+                try:
+                    results = await wavelink.Playable.search(f"jssearch:{query}", node=node)
+                    if results and not isinstance(results, wavelink.Playlist):
+                        return [_playable_to_track(results[0], requester_id)]
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+
         if is_url and "list=" in query and connected_nodes:
             rss_tracks = await self._yt_playlist_rss_fallback(query, requester_id, connected_nodes)
             if rss_tracks:
@@ -733,17 +743,25 @@ class Music(commands.Cog):
             cur = state.current
             cur.fallback_tried = True
             clean_title = re.sub(r"\s*[\(\[].*?[\)\]]", "", cur.title).split("|")[0].strip() or cur.title
-            try:
-                res = await wavelink.Playable.search(clean_title, source=wavelink.TrackSource.SoundCloud, node=player.node)
-                if res and not isinstance(res, wavelink.Playlist):
-                    fb_track = _playable_to_track(res[0], cur.requester_id)
-                    fb_track.fallback_tried = True
-                    state.current = fb_track
-                    await player.play(fb_track.playable, volume=int(round(state.volume * 100)))  # type: ignore[arg-type]
-                    await self._update_panel(state, player)
-                    return
-            except Exception:
-                pass
+            for fb_query, fb_src in (
+                (clean_title, wavelink.TrackSource.SoundCloud),
+                (f"jssearch:{clean_title}", None),
+            ):
+                try:
+                    res = (
+                        await wavelink.Playable.search(fb_query, node=player.node)
+                        if fb_src is None
+                        else await wavelink.Playable.search(fb_query, source=fb_src, node=player.node)
+                    )
+                    if res and not isinstance(res, wavelink.Playlist):
+                        fb_track = _playable_to_track(res[0], cur.requester_id)
+                        fb_track.fallback_tried = True
+                        state.current = fb_track
+                        await player.play(fb_track.playable, volume=int(round(state.volume * 100)))  # type: ignore[arg-type]
+                        await self._update_panel(state, player)
+                        return
+                except Exception:
+                    continue
 
             # If current node failed completely, switch VC player to another connected node and retry
             other_nodes = sorted(
