@@ -469,15 +469,24 @@ class Music(commands.Cog):
 
     async def _connect_lavalink_nodes(self) -> None:
         await self.bot.wait_until_ready()
-        if wavelink.Pool.nodes:
+        if any(n.status == wavelink.NodeStatus.CONNECTED for n in wavelink.Pool.nodes.values()):
             return
+        if wavelink.Pool.nodes:
+            try:
+                await wavelink.Pool.close()
+            except Exception:
+                pass
         configs = await self._discover_node_configs()
         nodes = [
-            wavelink.Node(identifier=f"evermore-{idx}", uri=uri, password=pw, retries=2)
+            wavelink.Node(identifier=f"evermore-{idx}", uri=uri, password=pw, retries=None)
             for idx, (uri, pw) in enumerate(configs, start=1)
         ]
         try:
             await wavelink.Pool.connect(nodes=nodes, client=self.bot)
+            for _ in range(20):
+                if any(n.status == wavelink.NodeStatus.CONNECTED for n in wavelink.Pool.nodes.values()):
+                    break
+                await asyncio.sleep(0.25)
             print(f"[Music] Connected Lavalink pool ({len(nodes)} node(s)): {[c[0] for c in configs]}")
         except Exception as exc:
             print(f"[Music] Lavalink Pool connect error: {exc}")
