@@ -695,6 +695,24 @@ class Music(commands.Cog):
         print(f"[Music Track Exception] guild={player.guild.id} node={player.node.identifier}: {payload.exception}")
 
     @commands.Cog.listener()
+    async def on_wavelink_websocket_closed(self, payload: wavelink.WebsocketClosedEventPayload) -> None:
+        player = payload.player
+        if not player or not player.guild:
+            return
+        code_val = getattr(payload.code, "value", payload.code)
+        print(f"[Music WS Closed] guild={player.guild.id} node={player.node.identifier} code={code_val} remote={payload.by_remote} reason={payload.reason}")
+        if payload.by_remote and code_val not in (1000, 4014):
+            state = self._get_state(player.guild.id)
+            if state.text_channel:
+                try:
+                    await state.text_channel.send(
+                        f"⚠️ Voice connection closed by Discord (`{code_val}: {payload.reason}`) on `{player.node.identifier}`.",
+                        delete_after=12,
+                    )
+                except discord.HTTPException:
+                    pass
+
+    @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload) -> None:
         player = payload.player
         if not player or not player.guild:
@@ -732,6 +750,7 @@ class Music(commands.Cog):
                             res = await wavelink.Playable.search(clean_title, source=wavelink.TrackSource.YouTubeMusic, node=alt_node)
                         if res and not isinstance(res, wavelink.Playlist):
                             await player.disconnect()
+                            await asyncio.sleep(0.5)
                             new_player = await ch.connect(
                                 cls=lambda c, vc_ch, _n=alt_node: wavelink.Player(c, vc_ch, nodes=[_n]),  # type: ignore[arg-type]
                                 self_deaf=True,
