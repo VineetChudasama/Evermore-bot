@@ -886,6 +886,7 @@ class Security(commands.Cog):
 
         released: list[discord.Member] = []
         failed: list[discord.Member] = []
+        recovered_roles: dict[int, list[str]] = {}
         total_roles_restored = 0
 
         for member in targets:
@@ -893,6 +894,7 @@ class Security(commands.Cog):
             try:
                 if q_role and q_role in member.roles:
                     await member.remove_roles(q_role, reason=f"Unquarantine all by {actor}: {reason}")
+                restored_names: list[str] = []
                 if saved_ids:
                     roles_to_add = [
                         r for rid in saved_ids
@@ -901,6 +903,8 @@ class Security(commands.Cog):
                     if roles_to_add:
                         await member.add_roles(*roles_to_add, reason=f"Unquarantine all by {actor}: {reason}")
                         total_roles_restored += len(roles_to_add)
+                        restored_names = [r.name for r in roles_to_add]
+                recovered_roles[member.id] = restored_names
                 released.append(member)
             except (discord.Forbidden, discord.HTTPException):
                 failed.append(member)
@@ -909,9 +913,18 @@ class Security(commands.Cog):
         for uid in db_ids - {m.id for m in targets}:
             await pop_quarantine(guild.id, uid)
 
-        released_lines = [f"• {m.mention} (`{m}`)" for m in released[:25]]
-        if len(released) > 25:
-            released_lines.append(f"*...and {len(released) - 25} more*")
+        released_lines: list[str] = []
+        for m in released[:20]:
+            rnames = recovered_roles.get(m.id, [])
+            if rnames:
+                shown = ", ".join(f"`{rn}`" for rn in rnames[:8])
+                extra = f" *+{len(rnames) - 8} more*" if len(rnames) > 8 else ""
+                role_txt = f"Recovered ({len(rnames)}): {shown}{extra}"
+            else:
+                role_txt = "Recovered: *None*"
+            released_lines.append(f"• {m.mention} (**{m.display_name}** • `{m}`)\n  ↳ {role_txt}")
+        if len(released) > 20:
+            released_lines.append(f"*...and {len(released) - 20} more*")
         released_text = "\n".join(released_lines) if released_lines else "None"
 
         embed = make_embed(
@@ -1048,14 +1061,26 @@ class Security(commands.Cog):
         if isinstance(actor, discord.Member) and actor.id != after.id:
             await self._apply_quarantine(actor, f"Assigned protected harmful role: {reason}", bot_actor)
 
-        role_mentions = ", ".join(r.mention for r in triggered)
+        role_details = ", ".join(f"**{r.name}** (`{r.id}`)" for r in triggered)
         alert = make_embed(
             "🚨 Auto-Quarantine Triggered",
-            f"Unauthorized assignment of harmful role(s): {role_mentions}\n**Both the giver and receiver have been quarantined.**",
+            pad_lines(
+                f"**Server:** {after.guild.name} (`{after.guild.id}`)",
+                f"**Harmful Role(s) Assigned:** {role_details}",
+                "**Action Taken:** Stripped harmful role(s) and quarantined both giver and receiver.",
+            ),
             discord.Color.red(),
         )
-        alert.add_field(name="Giver (Quarantined)", value=f"{actor.mention} (`{actor.id}`)", inline=True)
-        alert.add_field(name="Receiver (Quarantined)", value=f"{after.mention} (`{after.id}`)", inline=True)
+        alert.add_field(
+            name="Giver (Quarantined)",
+            value=f"{actor.mention}\n**{actor.display_name}** (`{actor}` • `{actor.id}`)",
+            inline=True,
+        )
+        alert.add_field(
+            name="Receiver (Quarantined)",
+            value=f"{after.mention}\n**{after.display_name}** (`{after}` • `{after.id}`)",
+            inline=True,
+        )
         alert.timestamp = discord.utils.utcnow()
         await send_mod_log(after.guild, alert)
         harm_settings = await get_guild_settings(after.guild.id)

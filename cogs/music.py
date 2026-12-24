@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+import json
 import os
 import random
 import re
@@ -67,6 +68,7 @@ class GuildMusicState:
     empty_task: asyncio.Task | None = None
     progress_task: asyncio.Task | None = None
     last_vc_status: str | None = None
+    suppress_next_end: bool = False
 
 
 def _playable_to_track(playable: wavelink.Playable, requester_id: int) -> Track:
@@ -311,6 +313,7 @@ class MusicPlayerView(discord.ui.View):
         state.queue.clear()
         state.current = None
         state.loop_mode = "off"
+        state.suppress_next_end = True
         await player.stop()
         await interaction.response.edit_message(
             embed=_build_player_embed(state, player),
@@ -522,6 +525,7 @@ class Music(commands.Cog):
             state.current = None
             state.loop_mode = "off"
             state.shuffle_enabled = False
+            state.suppress_next_end = True
             await self._update_vc_status(state, player)
             if state.panel_message:
                 try:
@@ -618,21 +622,114 @@ class Music(commands.Cog):
                 tracks.append(resolved)
         return tracks
 
+    async def _extract_spotify_queries(self, url: str) -> list[str]:
+        """Extract 'Title Artist' search queries from a Spotify playlist/album/track embed page."""
+        m = re.search(r"open\.spotify\.com/(?:intl-[a-z-]+/)?(playlist|album|track)/([A-Za-z0-9]+)", url)
+        if not m:
+            return []
+        kind, sp_id = m.group(1), m.group(2)
+        embed_url = f"https://open.spotify.com/embed/{kind}/{sp_id}"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+                async with session.get(embed_url, headers={"User-Agent": "Mozilla/5.0"}) as resp:
+                    if resp.status != 200:
+                        return []
+                    html = await resp.text()
+            idx = html.find("__NEXT_DATA__")
+            if idx == -1:
+                return []
+            start = html.find(">", idx) + 1
+            end = html.find("</script>", start)
+            data = json.loads(html[start:end])
+            entity = data.get("props", {}).get("pageProps", {}).get("state", {}).get("data", {}).get("entity", {})
+            if kind == "track":
+                title = (entity.get("name") or entity.get("title") or "").strip()
+                artists = ", ".join(a.get("name", "") for a in entity.get("artists", []) if a.get("name")) or entity.get("subtitle", "")
+                q = f"{title} {artists}".strip()
+                return [q] if q else []
+            queries: list[str] = []
+            for item in (entity.get("trackList") or [])[:50]:
+                t = (item.get("title") or "").strip()
+                sub = (item.get("subtitle") or "").strip()
+                if t:
+                    queries.append(f"{t} {sub}".strip())
+            return queries
+        except Exception:
+            return []
+
+    async def _resolve_single_query(
+        self,
+        q: str,
+        requester_id: int,
+        nodes: list[wavelink.Node],
+    ) -> Track | None:
+        for src in (wavelink.TrackSource.YouTubeMusic, wavelink.TrackSource.YouTube, wavelink.TrackSource.SoundCloud):
+            for node in nodes:
+                try:
+                    res = await wavelink.Playable.search(q, source=src, node=node)
+                    if res and not isinstance(res, wavelink.Playlist):
+                        return _playable_to_track(res[0], requester_id)
+                except Exception:
+                    continue
+        return None
+
+    async def _queue_spotify_rest(
+        self,
+        guild_id: int,
+        queries: list[str],
+        requester_id: int,
+        nodes: list[wavelink.Node],
+    ) -> None:
+        state = self._get_state(guild_id)
+        added = 0
+        for q in queries:
+            guild = self.bot.get_guild(guild_id)
+            player = guild.voice_client if guild else None
+            if not isinstance(player, wavelink.Player) or not player.connected:
+                break
+            tr = await self._resolve_single_query(q, requester_id, nodes)
+            if tr:
+                state.queue.append(tr)
+                added += 1
+        if added:
+            guild = self.bot.get_guild(guild_id)
+            player = guild.voice_client if guild else None
+            if isinstance(player, wavelink.Player) and player.connected:
+                await self._update_panel(state, player)
+
     async def _search_tracks(
         self,
         query: str,
         requester_id: int,
         preferred_node: wavelink.Node | None = None,
+        guild_id: int | None = None,
     ) -> list[Track]:
-        """Search across connected Lavalink nodes (preferring player's node)."""
+        """Search across connected Lavalink nodes (supports Spotify links, YT playlists, and text)."""
         is_url = query.startswith(("http://", "https://"))
-        sources = [None] if is_url else [wavelink.TrackSource.YouTubeMusic, wavelink.TrackSource.YouTube, wavelink.TrackSource.SoundCloud]
         connected_nodes = [n for n in wavelink.Pool.nodes.values() if n.status == wavelink.NodeStatus.CONNECTED]
         if not connected_nodes:
             connected_nodes = list(wavelink.Pool.nodes.values())
         if preferred_node and preferred_node in connected_nodes:
             connected_nodes.remove(preferred_node)
             connected_nodes.insert(0, preferred_node)
+
+        if is_url and "open.spotify.com/" in query:
+            sp_queries = await self._extract_spotify_queries(query)
+            if sp_queries:
+                first_track: Track | None = None
+                first_idx = 0
+                for idx, sq in enumerate(sp_queries):
+                    first_track = await self._resolve_single_query(sq, requester_id, connected_nodes)
+                    if first_track:
+                        first_idx = idx
+                        break
+                if first_track:
+                    remaining = sp_queries[first_idx + 1 :]
+                    if remaining and guild_id is not None:
+                        asyncio.create_task(self._queue_spotify_rest(guild_id, remaining, requester_id, connected_nodes))
+                    return [first_track]
+
+        sources = [None] if is_url else [wavelink.TrackSource.YouTubeMusic, wavelink.TrackSource.YouTube, wavelink.TrackSource.SoundCloud]
         last_exc: Exception | None = None
 
         for src in sources:
@@ -746,9 +843,12 @@ class Music(commands.Cog):
         player = payload.player
         if not player or not player.guild:
             return
-        if payload.reason in ("replaced", "stopped", "cleanup"):
-            return
         state = self._get_state(player.guild.id)
+        if state.suppress_next_end:
+            state.suppress_next_end = False
+            return
+        if payload.reason in ("replaced", "cleanup"):
+            return
         if payload.reason == "loadFailed" and state.current and not state.current.fallback_tried:
             cur = state.current
             cur.fallback_tried = True
@@ -902,7 +1002,7 @@ class Music(commands.Cog):
             state.text_channel = interaction.channel
 
         try:
-            tracks = await self._search_tracks(query, interaction.user.id, preferred_node=player.node)
+            tracks = await self._search_tracks(query, interaction.user.id, preferred_node=player.node, guild_id=interaction.guild.id)
         except Exception as exc:
             await interaction.followup.send(f"Could not load `{query}`: `{exc}`", ephemeral=True)
             return
@@ -947,6 +1047,13 @@ class Music(commands.Cog):
         if state and state.empty_task and not state.empty_task.done():
             state.empty_task.cancel()
 
+    def _check_empty_vc(self, guild_id: int, player: wavelink.Player | None) -> None:
+        if isinstance(player, wavelink.Player) and player.connected and player.channel:
+            if any(not m.bot for m in player.channel.members):
+                self._cancel_empty_disconnect(guild_id)
+            else:
+                self._schedule_empty_disconnect(guild_id)
+
     @commands.Cog.listener()
     async def on_voice_state_update(
         self,
@@ -954,16 +1061,11 @@ class Music(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
-        if member.bot:
-            return
         player = member.guild.voice_client
-        if not isinstance(player, wavelink.Player) or not player.connected:
+        if not isinstance(player, wavelink.Player) or not player.connected or not player.channel:
             return
-        if after.channel == player.channel:
-            self._cancel_empty_disconnect(member.guild.id)
-        elif before.channel == player.channel and after.channel != player.channel:
-            if not any(not m.bot for m in player.channel.members):
-                self._schedule_empty_disconnect(member.guild.id)
+        if before.channel == player.channel or after.channel == player.channel:
+            self._check_empty_vc(member.guild.id, player)
 
     # ------------------------------------------------------------------
     # Slash Commands
@@ -1050,6 +1152,7 @@ class Music(commands.Cog):
         state.current = None
         state.loop_mode = "off"
         if isinstance(player, wavelink.Player):
+            state.suppress_next_end = True
             await player.stop()
             await self._update_panel(state, player)
         await interaction.response.send_message("⏹️ Stopped playback and cleared the queue.", ephemeral=True)
@@ -1089,6 +1192,47 @@ class Music(commands.Cog):
         )
         await interaction.response.send_message(embed=_build_player_embed(state, player), view=view)
         state.panel_message = await interaction.original_response()
+
+    @app_commands.command(name="player", description="Post the interactive music player panel in this chat.")
+    @app_commands.guild_only()
+    async def player_cmd(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild or not interaction.channel or not hasattr(interaction.channel, "send"):
+            return
+        state = self._get_state(interaction.guild.id)
+        player = interaction.guild.voice_client if isinstance(interaction.guild.voice_client, wavelink.Player) else None
+        view = MusicPlayerView(
+            self,
+            interaction.guild.id,
+            is_paused=bool(player and player.paused),
+            shuffle_enabled=state.shuffle_enabled,
+        )
+        old_msg = state.panel_message
+        if old_msg:
+            try:
+                await old_msg.edit(view=None)
+            except discord.HTTPException:
+                pass
+        await interaction.response.send_message(embed=_build_player_embed(state, player), view=view)
+        state.panel_message = await interaction.original_response()
+        state.text_channel = interaction.channel
+
+    @app_commands.command(name="replay", description="Replay the current song from the beginning.")
+    @app_commands.guild_only()
+    async def replay_cmd(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        player = interaction.guild.voice_client
+        state = self._get_state(interaction.guild.id)
+        if not isinstance(player, wavelink.Player) or not player.connected or not state.current or not state.current.playable:
+            await interaction.response.send_message("Nothing is currently playing to replay.", ephemeral=True)
+            return
+        if not interaction.user.voice or interaction.user.voice.channel != player.channel:
+            await interaction.response.send_message(f"Join {player.channel.mention} to control the music player.", ephemeral=True)
+            return
+        state.suppress_next_end = True
+        await player.play(state.current.playable, start=0, volume=int(round(state.volume * 100)))
+        await self._update_panel(state, player)
+        await interaction.response.send_message(f"🔂 Replaying **{state.current.title}**.", ephemeral=True)
 
     @app_commands.command(name="volume", description="Set playback volume (10-150%).")
     @app_commands.describe(percent="Volume percentage from 10 to 150")
@@ -1191,7 +1335,7 @@ class Music(commands.Cog):
 
         async with ctx.typing():
             try:
-                tracks = await self._search_tracks(query, ctx.author.id, preferred_node=player.node)
+                tracks = await self._search_tracks(query, ctx.author.id, preferred_node=player.node, guild_id=ctx.guild.id)
             except Exception as exc:
                 await ctx.reply(f"Could not load `{query}`: `{exc}`", delete_after=10, mention_author=False)
                 return
@@ -1264,6 +1408,7 @@ class Music(commands.Cog):
         state.loop_mode = "off"
         player = ctx.guild.voice_client
         if isinstance(player, wavelink.Player):
+            state.suppress_next_end = True
             await player.stop()
             await self._update_panel(state, player)
         await ctx.reply("⏹️ Stopped and cleared queue.", delete_after=5, mention_author=False)
@@ -1300,6 +1445,45 @@ class Music(commands.Cog):
             shuffle_enabled=state.shuffle_enabled,
         )
         state.panel_message = await ctx.reply(embed=_build_player_embed(state, player), view=view, mention_author=False)
+
+    @commands.command(name="player", aliases=["panel"])
+    @commands.guild_only()
+    async def prefix_player(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        state = self._get_state(ctx.guild.id)
+        player = ctx.guild.voice_client if isinstance(ctx.guild.voice_client, wavelink.Player) else None
+        view = MusicPlayerView(
+            self,
+            ctx.guild.id,
+            is_paused=bool(player and player.paused),
+            shuffle_enabled=state.shuffle_enabled,
+        )
+        if state.panel_message:
+            try:
+                await state.panel_message.edit(view=None)
+            except discord.HTTPException:
+                pass
+        state.text_channel = ctx.channel
+        state.panel_message = await ctx.reply(embed=_build_player_embed(state, player), view=view, mention_author=False)
+
+    @commands.command(name="replay", aliases=["restart"])
+    @commands.guild_only()
+    async def prefix_replay(self, ctx: commands.Context) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        player = ctx.guild.voice_client
+        state = self._get_state(ctx.guild.id)
+        if not isinstance(player, wavelink.Player) or not player.connected or not state.current or not state.current.playable:
+            await ctx.reply("Nothing is currently playing to replay.", delete_after=6, mention_author=False)
+            return
+        if not ctx.author.voice or ctx.author.voice.channel != player.channel:
+            await ctx.reply(f"Join {player.channel.mention} to control the music player.", delete_after=6, mention_author=False)
+            return
+        state.suppress_next_end = True
+        await player.play(state.current.playable, start=0, volume=int(round(state.volume * 100)))
+        await self._update_panel(state, player)
+        await ctx.reply(f"🔂 Replaying **{state.current.title}**.", delete_after=6, mention_author=False)
 
     @commands.command(name="volume", aliases=["vol"])
     @commands.guild_only()

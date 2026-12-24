@@ -255,6 +255,8 @@ class Moderation(commands.Cog):
         dm_embed.set_footer(text=f"Server: {guild.name}")
         dm_embed.timestamp = discord.utils.utcnow()
         await send_owner_dm(self.bot, dm_embed, file=file)
+        if file is None:
+            await send_mod_log(guild, dm_embed)
 
     @staticmethod
     def _build_purge_transcript(
@@ -1057,7 +1059,7 @@ class Moderation(commands.Cog):
         await member.kick(reason=f"{ctx.author}: {reason}")
         await ctx.reply(embed=make_embed("👢 Member Kicked", pad_lines(f"{member.mention} was kicked.", f"**Reason:** {reason}"), discord.Color.orange()), mention_author=False)
         if ctx.guild:
-            await self._notify_owner_mod(ctx.guild, ctx.author, "Kick (Prefix)", f"{member} (`{member.id}`)", reason, discord.Color.orange(), ctx.channel)
+            await self._notify_owner_mod(ctx.guild, ctx.author, "Kick (Prefix)", f"{member.mention} • **{member.display_name}** (`{member}` • `{member.id}`)", reason, discord.Color.orange(), ctx.channel)
 
     @commands.command(name="ban")
     @commands.guild_only()
@@ -1070,7 +1072,7 @@ class Moderation(commands.Cog):
         await member.ban(reason=f"{ctx.author}: {reason}", delete_message_days=1)
         await ctx.reply(embed=make_embed("🔨 Member Banned", pad_lines(f"{member.mention} was banned.", f"**Reason:** {reason}"), discord.Color.red()), mention_author=False)
         if ctx.guild:
-            await self._notify_owner_mod(ctx.guild, ctx.author, "Ban (Prefix)", f"{member} (`{member.id}`)", reason, discord.Color.red(), ctx.channel)
+            await self._notify_owner_mod(ctx.guild, ctx.author, "Ban (Prefix)", f"{member.mention} • **{member.display_name}** (`{member}` • `{member.id}`)", reason, discord.Color.red(), ctx.channel)
 
     @commands.command(name="unban")
     @commands.guild_only()
@@ -1087,7 +1089,7 @@ class Moderation(commands.Cog):
             return
         await ctx.guild.unban(discord.Object(id=user_id), reason=f"{ctx.author}: {reason}")
         await ctx.reply(embed=make_embed("✅ User Unbanned", f"Unbanned `<@{user_id}>`.", discord.Color.green()), mention_author=False)
-        await self._notify_owner_mod(ctx.guild, ctx.author, "Unban (Prefix)", f"`{user_id}`", reason, discord.Color.green(), ctx.channel)
+        await self._notify_owner_mod(ctx.guild, ctx.author, "Unban (Prefix)", f"<@{user_id}> (`{user_id}`)", reason, discord.Color.green(), ctx.channel)
 
     @commands.command(name="timeout", aliases=["mute", "to"])
     @commands.guild_only()
@@ -1108,7 +1110,7 @@ class Moderation(commands.Cog):
         await member.timeout(delta, reason=f"{ctx.author}: {reason}")
         await ctx.reply(embed=make_embed("⏳ Member Timed Out", pad_lines(f"{member.mention} timed out for **{label}**.", f"**Reason:** {reason}"), discord.Color.orange()), mention_author=False)
         if ctx.guild:
-            await self._notify_owner_mod(ctx.guild, ctx.author, f"Timeout ({label}) (Prefix)", f"{member} (`{member.id}`)", reason, discord.Color.orange(), ctx.channel)
+            await self._notify_owner_mod(ctx.guild, ctx.author, f"Timeout ({label}) (Prefix)", f"{member.mention} • **{member.display_name}** (`{member}` • `{member.id}`)", reason, discord.Color.orange(), ctx.channel)
 
     @commands.command(name="rto", aliases=["untimeout", "unmute"])
     @commands.guild_only()
@@ -1121,7 +1123,7 @@ class Moderation(commands.Cog):
         await member.timeout(None, reason=f"{ctx.author}: {reason}")
         await ctx.reply(embed=make_embed("✅ Timeout Removed", pad_lines(f"Removed timeout from {member.mention}.", f"**Reason:** {reason}"), discord.Color.green()), mention_author=False)
         if ctx.guild:
-            await self._notify_owner_mod(ctx.guild, ctx.author, "Remove Timeout (Prefix)", f"{member} (`{member.id}`)", reason, discord.Color.green(), ctx.channel)
+            await self._notify_owner_mod(ctx.guild, ctx.author, "Remove Timeout (Prefix)", f"{member.mention} • **{member.display_name}** (`{member}` • `{member.id}`)", reason, discord.Color.green(), ctx.channel)
 
     @commands.command(name="warn", aliases=["w"])
     @commands.guild_only()
@@ -1133,7 +1135,7 @@ class Moderation(commands.Cog):
             return
         total = await add_warning(ctx.guild.id, member.id, ctx.author.id, reason)
         await ctx.reply(embed=make_embed("⚠️ Member Warned", pad_lines(f"{member.mention} warned (Total: **#{total}**).", f"**Reason:** {reason}"), discord.Color.orange()), mention_author=False)
-        await self._notify_owner_mod(ctx.guild, ctx.author, f"Warn (#{total}) (Prefix)", f"{member} (`{member.id}`)", reason, discord.Color.orange(), ctx.channel)
+        await self._notify_owner_mod(ctx.guild, ctx.author, f"Warn (#{total}) (Prefix)", f"{member.mention} • **{member.display_name}** (`{member}` • `{member.id}`)", reason, discord.Color.orange(), ctx.channel)
 
     @commands.command(name="warnings", aliases=["warns"])
     @commands.guild_only()
