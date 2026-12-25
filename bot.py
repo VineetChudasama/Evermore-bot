@@ -50,6 +50,7 @@ COGS = [
     "cogs.chat",
     "cogs.voice",
     "cogs.music",
+    "cogs.quote",
 ]
 
 
