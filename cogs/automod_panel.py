@@ -381,6 +381,10 @@ class ConfigPanelView(discord.ui.View):
             btn_edit.callback = self._on_edit_module  # type: ignore[method-assign]
             self.add_item(btn_edit)
 
+            btn_clear_ign = discord.ui.Button(label="Clear Ignored", emoji="🗑️", style=discord.ButtonStyle.secondary, row=1)
+            btn_clear_ign.callback = self._on_clear_ignored  # type: ignore[method-assign]
+            self.add_item(btn_clear_ign)
+
             btn_back = discord.ui.Button(label="All Rules", emoji="⬅️", style=discord.ButtonStyle.secondary, row=1)
             btn_back.callback = self._make_tab_cb("automod")  # type: ignore[method-assign]
             self.add_item(btn_back)
@@ -394,8 +398,8 @@ class ConfigPanelView(discord.ui.View):
             self.add_item(sel_act)
 
             role_sel = discord.ui.RoleSelect(
-                placeholder="Manage ignored roles (replaces list)...",
-                min_values=0,
+                placeholder="Add ignored roles...",
+                min_values=1,
                 max_values=10,
                 row=3,
             )
@@ -403,9 +407,9 @@ class ConfigPanelView(discord.ui.View):
             self.add_item(role_sel)
 
             ch_sel = discord.ui.ChannelSelect(
-                placeholder="Manage ignored channels (replaces list)...",
+                placeholder="Add ignored channels...",
                 channel_types=[discord.ChannelType.text, discord.ChannelType.voice, discord.ChannelType.public_thread],
-                min_values=0,
+                min_values=1,
                 max_values=10,
                 row=4,
             )
@@ -422,9 +426,9 @@ class ConfigPanelView(discord.ui.View):
             self.add_item(sel_mode)
 
             ch_sel = discord.ui.ChannelSelect(
-                placeholder="Assign channels to this rule (replaces list)...",
+                placeholder="Add channels to this rule...",
                 channel_types=[discord.ChannelType.text],
-                min_values=0,
+                min_values=1,
                 max_values=15,
                 row=2,
             )
@@ -432,17 +436,21 @@ class ConfigPanelView(discord.ui.View):
             self.add_item(ch_sel)
 
             role_sel = discord.ui.RoleSelect(
-                placeholder="Bypass roles for special channels (replaces list)...",
-                min_values=0,
+                placeholder="Add bypass roles for special channels...",
+                min_values=1,
                 max_values=10,
                 row=3,
             )
             role_sel.callback = self._on_pick_special_roles  # type: ignore[method-assign]
             self.add_item(role_sel)
 
-            btn_clear = discord.ui.Button(label="Clear Selected Rule Channels", emoji="🗑️", style=discord.ButtonStyle.danger, row=4)
+            btn_clear = discord.ui.Button(label="Clear Rule Channels", emoji="🗑️", style=discord.ButtonStyle.danger, row=4)
             btn_clear.callback = self._on_clear_special_mode  # type: ignore[method-assign]
             self.add_item(btn_clear)
+
+            btn_clear_roles = discord.ui.Button(label="Clear Bypass Roles", emoji="🗑️", style=discord.ButtonStyle.secondary, row=4)
+            btn_clear_roles.callback = self._on_clear_special_roles  # type: ignore[method-assign]
+            self.add_item(btn_clear_roles)
 
         elif self.tab == "logs":
             log_opts = [
@@ -603,16 +611,30 @@ class ConfigPanelView(discord.ui.View):
         await self.cog.reload_guild_cache(self.guild.id)
         await self.refresh(interaction)
 
+    @staticmethod
+    def _merge_ids(existing: list[int], picked: list[int]) -> list[int]:
+        return list(dict.fromkeys([*existing, *picked]))
+
+    async def _on_clear_ignored(self, interaction: discord.Interaction) -> None:
+        enabled, cfg = self._get_mod_state(self.selected_module)
+        cfg["ignored_roles"] = []
+        cfg["ignored_channels"] = []
+        await save_module_config(self.guild.id, self.selected_module, enabled, cfg)
+        await self.cog.reload_guild_cache(self.guild.id)
+        await self.refresh(interaction)
+
     async def _on_pick_ignored_roles(self, interaction: discord.Interaction) -> None:
         enabled, cfg = self._get_mod_state(self.selected_module)
-        cfg["ignored_roles"] = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        picked = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        cfg["ignored_roles"] = self._merge_ids(cfg.get("ignored_roles", []), picked)
         await save_module_config(self.guild.id, self.selected_module, enabled, cfg)
         await self.cog.reload_guild_cache(self.guild.id)
         await self.refresh(interaction)
 
     async def _on_pick_ignored_channels(self, interaction: discord.Interaction) -> None:
         enabled, cfg = self._get_mod_state(self.selected_module)
-        cfg["ignored_channels"] = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        picked = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        cfg["ignored_channels"] = self._merge_ids(cfg.get("ignored_channels", []), picked)
         await save_module_config(self.guild.id, self.selected_module, enabled, cfg)
         await self.cog.reload_guild_cache(self.guild.id)
         await self.refresh(interaction)
@@ -624,15 +646,26 @@ class ConfigPanelView(discord.ui.View):
     async def _on_pick_special_channels(self, interaction: discord.Interaction) -> None:
         enabled, cfg = self._get_special_state()
         rules = cfg.setdefault("rules", {})
-        rules[self.selected_special_mode] = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        picked = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        rules[self.selected_special_mode] = self._merge_ids(rules.get(self.selected_special_mode, []), picked)
         await save_module_config(self.guild.id, "special_channels", enabled, cfg)
         await self.cog.reload_guild_cache(self.guild.id)
         await self.refresh(interaction)
 
     async def _on_pick_special_roles(self, interaction: discord.Interaction) -> None:
         enabled, cfg = self._get_special_state()
-        cfg["ignored_roles"] = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        picked = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        cfg["ignored_roles"] = self._merge_ids(cfg.get("ignored_roles", []), picked)
         await save_module_config(self.guild.id, "special_channels", enabled, cfg)
+        await self.cog.reload_guild_cache(self.guild.id)
+        await self.refresh(interaction)
+
+    async def _on_clear_special_roles(self, interaction: discord.Interaction) -> None:
+        enabled, cfg = self._get_special_state()
+        cfg["ignored_roles"] = []
+        await save_module_config(self.guild.id, "special_channels", enabled, cfg)
+        await self.cog.reload_guild_cache(self.guild.id)
+        await self.refresh(interaction)
         await self.cog.reload_guild_cache(self.guild.id)
         await self.refresh(interaction)
 
