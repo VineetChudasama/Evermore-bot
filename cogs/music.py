@@ -163,10 +163,11 @@ class QueueView(discord.ui.View):
 
     PER_PAGE = 8
 
-    def __init__(self, state: GuildMusicState, page: int = 0) -> None:
+    def __init__(self, state: GuildMusicState, page: int = 0, cog: "Music | None" = None) -> None:
         super().__init__(timeout=120)
         self.state = state
         self.page = page
+        self.cog = cog
         self._sync_buttons()
 
     def _total_pages(self) -> int:
@@ -177,6 +178,7 @@ class QueueView(discord.ui.View):
         self.page = max(0, min(self.page, total - 1))
         self.btn_prev.disabled = self.page <= 0
         self.btn_next.disabled = self.page >= total - 1
+        self.btn_clear.disabled = len(self.state.queue) == 0
 
     def build_embed(self) -> discord.Embed:
         total = self._total_pages()
@@ -222,6 +224,24 @@ class QueueView(discord.ui.View):
         self.page = min(self._total_pages() - 1, self.page + 1)
         self._sync_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(emoji="🗑️", label="Clear Queue", style=discord.ButtonStyle.danger)
+    async def btn_clear(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild and isinstance(interaction.user, discord.Member):
+            player = interaction.guild.voice_client
+            if isinstance(player, wavelink.Player) and player.connected and player.channel:
+                if not interaction.user.voice or interaction.user.voice.channel != player.channel:
+                    await interaction.response.send_message(
+                        f"Join {player.channel.mention} to clear the queue.", ephemeral=True
+                    )
+                    return
+        self.state.queue.clear()
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        if self.cog and interaction.guild:
+            player = interaction.guild.voice_client
+            if isinstance(player, wavelink.Player):
+                await self.cog._update_panel(self.state, player)
 
 
 class AddSongModal(discord.ui.Modal, title="Add Song to Queue"):
@@ -384,7 +404,7 @@ class MusicPlayerView(discord.ui.View):
     @discord.ui.button(emoji="📋", label="Queue", style=discord.ButtonStyle.secondary, custom_id="evermore_music_queue", row=1)
     async def btn_queue(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         state = self.cog._get_state(self.guild_id)
-        qv = QueueView(state)
+        qv = QueueView(state, cog=self.cog)
         await interaction.response.send_message(embed=qv.build_embed(), view=qv, ephemeral=True)
 
     @discord.ui.button(emoji="➕", label="Add Song", style=discord.ButtonStyle.success, custom_id="evermore_music_add", row=1)
@@ -1182,6 +1202,48 @@ class Music(commands.Cog):
         else:
             await interaction.response.send_message("Nothing is playing to skip.", ephemeral=True)
 
+    @app_commands.command(name="skipall", description="Skip the current song and clear the entire queue.")
+    @app_commands.guild_only()
+    async def skipall(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        player = interaction.guild.voice_client
+        state = self._get_state(interaction.guild.id)
+        cleared = len(state.queue)
+        had_current = state.current is not None
+        if not had_current and cleared == 0:
+            await interaction.response.send_message("Nothing is playing or queued.", ephemeral=True)
+            return
+        if state.progress_task and not state.progress_task.done():
+            state.progress_task.cancel()
+        state.queue.clear()
+        state.current = None
+        state.loop_mode = "off"
+        if isinstance(player, wavelink.Player):
+            state.suppress_next_end = True
+            await player.stop()
+            await self._update_panel(state, player)
+        await interaction.response.send_message(
+            f"⏭️ Skipped all (**{cleared}** queued track(s) cleared).",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="clearqueue", description="Clear all upcoming songs in the queue (keeps current song playing).")
+    @app_commands.guild_only()
+    async def clearqueue(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        state = self._get_state(interaction.guild.id)
+        cleared = len(state.queue)
+        if cleared == 0:
+            await interaction.response.send_message("The queue is already empty.", ephemeral=True)
+            return
+        state.queue.clear()
+        player = interaction.guild.voice_client
+        if isinstance(player, wavelink.Player):
+            await self._update_panel(state, player)
+        await interaction.response.send_message(f"🗑️ Cleared **{cleared}** track(s) from the queue.", ephemeral=True)
+
     @app_commands.command(name="stop", description="Stop playback and clear the music queue.")
     @app_commands.guild_only()
     async def stop(self, interaction: discord.Interaction) -> None:
@@ -1217,7 +1279,7 @@ class Music(commands.Cog):
     async def queue(self, interaction: discord.Interaction) -> None:
         if not interaction.guild:
             return
-        qv = QueueView(self._get_state(interaction.guild.id))
+        qv = QueueView(self._get_state(interaction.guild.id), cog=self)
         await interaction.response.send_message(embed=qv.build_embed(), view=qv, ephemeral=True)
 
     @app_commands.command(name="nowplaying", description="Show the interactive music player panel.")
@@ -1435,6 +1497,45 @@ class Music(commands.Cog):
         if isinstance(player, wavelink.Player) and (player.playing or player.paused):
             await player.skip(force=True)
             await ctx.reply("⏭️ Skipped.", delete_after=5, mention_author=False)
+
+    @commands.command(name="skipall", aliases=["sa", "clearall"])
+    @commands.guild_only()
+    async def prefix_skipall(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        state = self._get_state(ctx.guild.id)
+        cleared = len(state.queue)
+        had_current = state.current is not None
+        if not had_current and cleared == 0:
+            await ctx.reply("Nothing is playing or queued.", delete_after=5, mention_author=False)
+            return
+        if state.progress_task and not state.progress_task.done():
+            state.progress_task.cancel()
+        state.queue.clear()
+        state.current = None
+        state.loop_mode = "off"
+        player = ctx.guild.voice_client
+        if isinstance(player, wavelink.Player):
+            state.suppress_next_end = True
+            await player.stop()
+            await self._update_panel(state, player)
+        await ctx.reply(f"⏭️ Skipped all (**{cleared}** queued track(s) cleared).", delete_after=6, mention_author=False)
+
+    @commands.command(name="clearqueue", aliases=["cq", "clearq", "emptyqueue"])
+    @commands.guild_only()
+    async def prefix_clearqueue(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        state = self._get_state(ctx.guild.id)
+        cleared = len(state.queue)
+        if cleared == 0:
+            await ctx.reply("The queue is already empty.", delete_after=5, mention_author=False)
+            return
+        state.queue.clear()
+        player = ctx.guild.voice_client
+        if isinstance(player, wavelink.Player):
+            await self._update_panel(state, player)
+        await ctx.reply(f"🗑️ Cleared **{cleared}** track(s) from the queue.", delete_after=6, mention_author=False)
 
     @commands.command(name="pause")
     @commands.guild_only()
