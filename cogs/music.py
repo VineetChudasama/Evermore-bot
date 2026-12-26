@@ -1265,6 +1265,28 @@ class Music(commands.Cog):
             await self._update_panel(state, player)
         await interaction.response.send_message(f"🔁 Loop mode set to **{mode.name}**.", ephemeral=True)
 
+    @app_commands.command(
+        name="loopqueue",
+        description="Toggle queue repeat (adds finished songs to the end until disabled).",
+    )
+    @app_commands.describe(enabled="Optional: True to enable, False to disable (omitted toggles).")
+    @app_commands.guild_only()
+    async def loopqueue(self, interaction: discord.Interaction, enabled: bool | None = None) -> None:
+        if not interaction.guild:
+            return
+        state = self._get_state(interaction.guild.id)
+        target_on = (state.loop_mode != "queue") if enabled is None else enabled
+        state.loop_mode = "queue" if target_on else "off"
+        player = interaction.guild.voice_client
+        if isinstance(player, wavelink.Player):
+            await self._update_panel(state, player)
+        await interaction.response.send_message(
+            "🔁 Queue loop **enabled** — finished songs will be added to the end of the queue until disabled."
+            if target_on
+            else "🔁 Queue loop **disabled**.",
+            ephemeral=True,
+        )
+
     @app_commands.command(name="shuffle", description="Shuffle the music queue.")
     @app_commands.guild_only()
     async def shuffle(self, interaction: discord.Interaction) -> None:
@@ -1497,6 +1519,64 @@ class Music(commands.Cog):
             await player.set_volume(percent)
             await self._update_panel(state, player)
         await ctx.reply(f"🔊 Volume set to **{percent}%**.", delete_after=5, mention_author=False)
+
+    @commands.command(name="loop", aliases=["repeat"])
+    @commands.guild_only()
+    async def prefix_loop(self, ctx: commands.Context, mode: str | None = None) -> None:
+        if not ctx.guild:
+            return
+        state = self._get_state(ctx.guild.id)
+        if mode is None:
+            order = ("off", "track", "queue")
+            state.loop_mode = order[(order.index(state.loop_mode) + 1) % len(order)]
+        else:
+            m = mode.strip().lower()
+            if m in ("off", "disable", "disabled", "none", "stop"):
+                state.loop_mode = "off"
+            elif m in ("track", "song", "single", "one"):
+                state.loop_mode = "track"
+            elif m in ("queue", "playlist", "all", "on", "enable", "enabled"):
+                state.loop_mode = "queue"
+            else:
+                await ctx.reply("Usage: `.loop [off|track|queue]`", delete_after=6, mention_author=False)
+                return
+        player = ctx.guild.voice_client
+        if isinstance(player, wavelink.Player):
+            await self._update_panel(state, player)
+        labels = {"off": "Off", "track": "Track", "queue": "Queue"}
+        await ctx.reply(f"🔁 Loop mode set to **{labels[state.loop_mode]}**.", delete_after=6, mention_author=False)
+
+    @commands.command(
+        name="loopqueue",
+        aliases=["lq", "repeatqueue", "rq", "loopplaylist", "lp", "repeatplaylist"],
+    )
+    @commands.guild_only()
+    async def prefix_loopqueue(self, ctx: commands.Context, mode: str | None = None) -> None:
+        if not ctx.guild:
+            return
+        state = self._get_state(ctx.guild.id)
+        if mode is None:
+            target_on = state.loop_mode != "queue"
+        else:
+            m = mode.strip().lower()
+            if m in ("on", "enable", "enabled", "true", "start", "yes"):
+                target_on = True
+            elif m in ("off", "disable", "disabled", "false", "stop", "no"):
+                target_on = False
+            else:
+                await ctx.reply("Usage: `.loopqueue [on|off]`", delete_after=6, mention_author=False)
+                return
+        state.loop_mode = "queue" if target_on else "off"
+        player = ctx.guild.voice_client
+        if isinstance(player, wavelink.Player):
+            await self._update_panel(state, player)
+        await ctx.reply(
+            "🔁 Queue loop **enabled** — finished songs will be added to the end of the queue until disabled."
+            if target_on
+            else "🔁 Queue loop **disabled**.",
+            delete_after=8,
+            mention_author=False,
+        )
 
     @commands.command(name="music_debug", aliases=["mdebug"])
     @commands.guild_only()
