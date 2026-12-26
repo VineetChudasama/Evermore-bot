@@ -282,6 +282,7 @@ class ConfigPanelView(discord.ui.View):
         self.guild = guild
         self.author_id = author_id
         self.tab = tab  # "automod" | "module" | "special" | "logs"
+        self.automod_page: int = 0
         self.selected_module: str = "spam"
         self.selected_special_mode: str = "images_videos_audios"
         self.selected_log_key: str = "automod"
@@ -336,6 +337,11 @@ class ConfigPanelView(discord.ui.View):
             self.add_item(btn)
 
         if self.tab == "automod":
+            all_keys = list(MODULE_DEFS.keys())
+            per_page = 6
+            total_pages = max(1, (len(all_keys) + per_page - 1) // per_page)
+            self.automod_page = max(0, min(self.automod_page, total_pages - 1))
+
             options = []
             for key, meta in MODULE_DEFS.items():
                 enabled, cfg = self._get_mod_state(key)
@@ -351,6 +357,14 @@ class ConfigPanelView(discord.ui.View):
             sel = discord.ui.Select(placeholder="Select an AutoMod rule to configure...", options=options, row=1)
             sel.callback = self._on_pick_module  # type: ignore[method-assign]
             self.add_item(sel)
+
+            btn_prev = discord.ui.Button(label="Prev", emoji="◀️", style=discord.ButtonStyle.secondary, disabled=(self.automod_page <= 0), row=2)
+            btn_prev.callback = self._on_automod_prev  # type: ignore[method-assign]
+            self.add_item(btn_prev)
+
+            btn_next = discord.ui.Button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary, disabled=(self.automod_page >= total_pages - 1), row=2)
+            btn_next.callback = self._on_automod_next  # type: ignore[method-assign]
+            self.add_item(btn_next)
 
         elif self.tab == "module":
             enabled, cfg = self._get_mod_state(self.selected_module)
@@ -460,19 +474,29 @@ class ConfigPanelView(discord.ui.View):
 
     def build_embed(self) -> discord.Embed:
         if self.tab == "automod":
-            lines = []
-            for key, meta in MODULE_DEFS.items():
+            all_keys = list(MODULE_DEFS.keys())
+            per_page = 6
+            total_pages = max(1, (len(all_keys) + per_page - 1) // per_page)
+            page = max(0, min(self.automod_page, total_pages - 1))
+            chunk = all_keys[page * per_page : (page + 1) * per_page]
+            enabled_total = sum(1 for k in all_keys if self._get_mod_state(k)[0])
+
+            embed = make_embed(
+                "🛡️  Evermore AutoMod Control Panel",
+                "Pick any rule from the dropdown below to toggle it, edit values, or set ignored roles & channels.",
+                discord.Color.blurple(),
+            )
+            for key in chunk:
+                meta = MODULE_DEFS[key]
                 enabled, cfg = self._get_mod_state(key)
                 badge = "🟢" if enabled else "🔴"
                 act = ACTION_LABELS.get(cfg.get("action", "delete"), "Delete")
-                lines.append(f"{badge} {meta['emoji']} **{meta['name']}** — `{_format_rule_summary(key, cfg)}` • *{act}*")
-            embed = make_embed(
-                "🛡️  Evermore AutoMod Control Panel",
-                "Select any rule below to enable/disable it, edit thresholds, change actions, or manage ignored roles & channels.\n\n"
-                + "\n".join(lines),
-                discord.Color.blurple(),
-            )
-            embed.set_footer(text="All changes save instantly to the database.")
+                embed.add_field(
+                    name=f"{badge}  {meta['emoji']} {meta['name']}",
+                    value=f"`{_format_rule_summary(key, cfg)}`\n*{act}*\n\u200b",
+                    inline=True,
+                )
+            embed.set_footer(text=f"Page {page + 1}/{total_pages}  •  {enabled_total}/{len(all_keys)} rules enabled  •  Saves automatically")
             return embed
 
         if self.tab == "module":
@@ -480,50 +504,69 @@ class ConfigPanelView(discord.ui.View):
             enabled, cfg = self._get_mod_state(self.selected_module)
             roles = [f"<@&{rid}>" for rid in cfg.get("ignored_roles", [])]
             chans = [f"<#{cid}>" for cid in cfg.get("ignored_channels", [])]
-            desc = (
-                f"{meta['desc']}\n\n"
-                f"**Status:** {'🟢 Enabled' if enabled else '🔴 Disabled'}\n"
-                f"**Condition:** `{_format_rule_summary(self.selected_module, cfg)}`\n"
-                f"**Action:** `{ACTION_LABELS.get(cfg.get('action', 'delete'), 'Delete')}` "
-                f"(Timeout: `{cfg.get('timeout_sec', 60)}s`)\n"
-                f"**Ignored Roles:** {', '.join(roles) if roles else '`None`'}\n"
-                f"**Ignored Channels:** {', '.join(chans) if chans else '`None`'}"
+            embed = make_embed(
+                f"{meta['emoji']}  {meta['name']} Configuration",
+                meta["desc"],
+                discord.Color.green() if enabled else discord.Color.dark_grey(),
             )
-            if self.selected_module == "words" and cfg.get("words"):
-                desc += f"\n**Words:** `{', '.join(cfg['words'][:15])}`"
-            if self.selected_module in ("links", "invites") and cfg.get("exceptions"):
-                desc += f"\n**Exceptions:** `{', '.join(cfg['exceptions'][:15])}`"
-            return make_embed(f"{meta['emoji']}  {meta['name']} Configuration", desc, discord.Color.green() if enabled else discord.Color.dark_grey())
+            embed.add_field(name="Status", value="🟢 Enabled" if enabled else "🔴 Disabled", inline=True)
+            embed.add_field(name="Condition", value=f"`{_format_rule_summary(self.selected_module, cfg)}`", inline=True)
+            embed.add_field(
+                name="Action",
+                value=f"`{ACTION_LABELS.get(cfg.get('action', 'delete'), 'Delete')}`\nTimeout: `{cfg.get('timeout_sec', 60)}s`",
+                inline=True,
+            )
+            embed.add_field(name="Ignored Roles", value=", ".join(roles) if roles else "`None`", inline=True)
+            embed.add_field(name="Ignored Channels", value=", ".join(chans) if chans else "`None`", inline=True)
+            if self.selected_module == "words":
+                words = cfg.get("words", [])
+                embed.add_field(name="Blocked Words", value=f"`{', '.join(words[:15])}`" if words else "`None`", inline=False)
+            if self.selected_module in ("links", "invites"):
+                exc = cfg.get("exceptions", [])
+                embed.add_field(name="Exceptions", value=f"`{', '.join(exc[:15])}`" if exc else "`None`", inline=False)
+            return embed
 
         if self.tab == "special":
             _, cfg = self._get_special_state()
             rules = cfg.get("rules", {})
-            lines = []
+            embed = make_embed(
+                "📺  Special Channels",
+                "Restrict specific channels to only allowed content types.",
+                discord.Color.teal(),
+            )
             for mode_key, mode_label in SPECIAL_MODES.items():
                 cids = rules.get(mode_key, [])
                 marker = "👉 " if mode_key == self.selected_special_mode else ""
                 ch_txt = ", ".join(f"<#{cid}>" for cid in cids) if cids else "`None`"
-                lines.append(f"{marker}**{mode_label}:** {ch_txt}")
+                embed.add_field(name=f"{marker}{mode_label}", value=f"{ch_txt}\n\u200b", inline=True)
             roles = [f"<@&{rid}>" for rid in cfg.get("ignored_roles", [])]
-            lines.append(f"\n**Bypass Roles:** {', '.join(roles) if roles else '`None`'}")
-            return make_embed(
-                "📺  Special Channels",
-                "Restrict specific channels to only certain content types.\n\n" + "\n".join(lines),
-                discord.Color.teal(),
-            )
+            embed.add_field(name="🛡️ Bypass Roles", value=", ".join(roles) if roles else "`None`", inline=False)
+            return embed
 
         # logs tab
-        lines = []
-        for k, label, desc in LOG_CATEGORIES:
-            cid = self._log_routes.get(k)
-            marker = "👉 " if k == self.selected_log_key else ""
-            ch_txt = f"<#{cid}>" if cid else "`Not Set`"
-            lines.append(f"{marker}**{label}:** {ch_txt} — *{desc}*")
-        return make_embed(
+        embed = make_embed(
             "📜  Multi-Channel Logging Setup",
-            "Pick a log category below, then choose its text channel.\n\n" + "\n".join(lines),
+            "Select a log category below, then pick the text channel where those logs should be sent.",
             discord.Color.gold(),
         )
+        for k, label, desc in LOG_CATEGORIES:
+            cid = self._log_routes.get(k)
+            marker = "👉 " if k == self.selected_log_key else "📌 "
+            ch_txt = f"<#{cid}>" if cid else "`Not Set`"
+            embed.add_field(
+                name=f"{marker}{label}",
+                value=f"{ch_txt}\n*{desc}*\n\u200b",
+                inline=True,
+            )
+        return embed
+
+    async def _on_automod_prev(self, interaction: discord.Interaction) -> None:
+        self.automod_page = max(0, self.automod_page - 1)
+        await self.refresh(interaction)
+
+    async def _on_automod_next(self, interaction: discord.Interaction) -> None:
+        self.automod_page += 1
+        await self.refresh(interaction)
 
     async def refresh(self, interaction: discord.Interaction) -> None:
         await self.load_state()
