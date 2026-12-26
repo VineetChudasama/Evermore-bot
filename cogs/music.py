@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 import wavelink
 from utils.helpers import make_embed
 
@@ -412,10 +412,31 @@ class Music(commands.Cog):
 
     async def cog_load(self) -> None:
         self._nodes_task = asyncio.create_task(self._connect_lavalink_nodes())
+        if not self._empty_vc_watchdog.is_running():
+            self._empty_vc_watchdog.start()
 
     async def cog_unload(self) -> None:
+        if self._empty_vc_watchdog.is_running():
+            self._empty_vc_watchdog.cancel()
         if self._nodes_task and not self._nodes_task.done():
             self._nodes_task.cancel()
+
+    @tasks.loop(seconds=30)
+    async def _empty_vc_watchdog(self) -> None:
+        for guild in list(self.bot.guilds):
+            me_voice = guild.me.voice if guild.me else None
+            ch = me_voice.channel if me_voice else None
+            if not isinstance(ch, discord.VoiceChannel):
+                continue
+            if any(not m.bot for m in ch.members):
+                continue
+            state = self._get_state(guild.id)
+            if state.empty_task is None or state.empty_task.done():
+                self._schedule_empty_disconnect(guild.id)
+
+    @_empty_vc_watchdog.before_loop
+    async def _before_empty_vc_watchdog(self) -> None:
+        await self.bot.wait_until_ready()
 
     async def _discover_node_configs(self) -> list[tuple[str, str]]:
         """Return custom env node if set, otherwise probe & rank live v4 SSL nodes by lowest load."""
@@ -526,7 +547,10 @@ class Music(commands.Cog):
             state.loop_mode = "off"
             state.shuffle_enabled = False
             state.suppress_next_end = True
-            await self._update_vc_status(state, player)
+            try:
+                await self._update_vc_status(state, player)
+            except Exception:
+                pass
             if state.panel_message:
                 try:
                     await state.panel_message.edit(embed=_build_player_embed(state, None), view=None)
@@ -535,7 +559,13 @@ class Music(commands.Cog):
                 state.panel_message = None
         if player and player.connected:
             try:
-                await player.disconnect()
+                await player.disconnect(force=True)
+            except Exception:
+                pass
+        guild = self.bot.get_guild(guild_id)
+        if guild and guild.me and guild.me.voice and guild.me.voice.channel:
+            try:
+                await guild.change_voice_state(channel=None)
             except Exception:
                 pass
 
@@ -1035,10 +1065,15 @@ class Music(commands.Cog):
         async def _wait_and_leave() -> None:
             await asyncio.sleep(EMPTY_VC_TIMEOUT_SEC)
             guild = self.bot.get_guild(guild_id)
-            player = guild.voice_client if guild else None
-            if isinstance(player, wavelink.Player) and player.connected and player.channel:
-                if not any(not m.bot for m in player.channel.members):
-                    await self._cleanup_guild(guild_id, player)
+            if not guild:
+                return
+            player = guild.voice_client
+            wl_player = player if isinstance(player, wavelink.Player) else None
+            ch = (wl_player.channel if wl_player and wl_player.channel else None) or (
+                guild.me.voice.channel if guild.me and guild.me.voice else None
+            )
+            if ch and not any(not m.bot for m in ch.members):
+                await self._cleanup_guild(guild_id, wl_player)
 
         state.empty_task = asyncio.create_task(_wait_and_leave())
 
@@ -1048,8 +1083,12 @@ class Music(commands.Cog):
             state.empty_task.cancel()
 
     def _check_empty_vc(self, guild_id: int, player: wavelink.Player | None) -> None:
-        if isinstance(player, wavelink.Player) and player.connected and player.channel:
-            if any(not m.bot for m in player.channel.members):
+        guild = self.bot.get_guild(guild_id)
+        ch = (player.channel if isinstance(player, wavelink.Player) and player.channel else None) or (
+            guild.me.voice.channel if guild and guild.me and guild.me.voice else None
+        )
+        if ch:
+            if any(not m.bot for m in ch.members):
                 self._cancel_empty_disconnect(guild_id)
             else:
                 self._schedule_empty_disconnect(guild_id)
@@ -1062,10 +1101,14 @@ class Music(commands.Cog):
         after: discord.VoiceState,
     ) -> None:
         player = member.guild.voice_client
-        if not isinstance(player, wavelink.Player) or not player.connected or not player.channel:
+        wl_player = player if isinstance(player, wavelink.Player) else None
+        ch = (wl_player.channel if wl_player and wl_player.channel else None) or (
+            member.guild.me.voice.channel if member.guild.me and member.guild.me.voice else None
+        )
+        if not ch:
             return
-        if before.channel == player.channel or after.channel == player.channel:
-            self._check_empty_vc(member.guild.id, player)
+        if (before.channel and before.channel.id == ch.id) or (after.channel and after.channel.id == ch.id):
+            self._check_empty_vc(member.guild.id, wl_player)
 
     # ------------------------------------------------------------------
     # Slash Commands

@@ -872,19 +872,22 @@ class Voice(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
-        if member.bot:
-            return
-
-        # Auto-delete empty Evermore-created temp VCs, or clear temporary in-VC chat access on leave
+        # Auto-delete empty Evermore-created temp VCs (including when the bot itself leaves),
+        # or clear temporary in-VC chat access when a human leaves.
         if before.channel and isinstance(before.channel, discord.VoiceChannel) and before.channel != after.channel:
             rec = await get_temp_vc(before.channel.id)
-            if rec and rec.get("is_auto_created") and len(before.channel.members) == 0:
-                await delete_temp_vc(before.channel.id)
-                try:
-                    await before.channel.delete(reason="Temp VC is empty")
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
-            else:
+            if rec and rec.get("is_auto_created"):
+                has_humans = any(not m.bot for m in before.channel.members)
+                bot_still_inside = bool(before.channel.guild.me and before.channel.guild.me in before.channel.members)
+                if not has_humans and not bot_still_inside:
+                    await delete_temp_vc(before.channel.id)
+                    try:
+                        await before.channel.delete(reason="Temp VC is empty")
+                    except (discord.Forbidden, discord.HTTPException):
+                        pass
+                    if member.bot:
+                        return
+            if not member.bot:
                 ow = before.channel.overwrites_for(member)
                 is_owner = rec is not None and rec.get("owner_id") == member.id
                 if not is_owner and ow.connect is None:
@@ -892,6 +895,9 @@ class Voice(commands.Cog):
                         await before.channel.set_permissions(member, overwrite=None, reason="Left VC chat access cleanup")
                     except (discord.Forbidden, discord.HTTPException):
                         pass
+
+        if member.bot:
+            return
 
         # Join-to-Create trigger & grant VC chat access to members inside any VC
         if after.channel and isinstance(after.channel, discord.VoiceChannel) and after.channel != before.channel:
