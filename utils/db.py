@@ -188,6 +188,27 @@ async def init_db() -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS automod_module_configs (
+                guild_id INTEGER NOT NULL,
+                module_key TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                config_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (guild_id, module_key)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS guild_log_routes (
+                guild_id INTEGER NOT NULL,
+                log_key TEXT NOT NULL,
+                channel_id INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, log_key)
+            )
+            """
+        )
         await db.commit()
 
 
@@ -774,3 +795,78 @@ async def pop_afk(guild_id: int, user_id: int) -> tuple[dict, list[dict]] | None
         await db.execute("DELETE FROM afk_mentions WHERE guild_id = ? AND target_user_id = ?", (guild_id, user_id))
         await db.commit()
         return dict(row), mentions
+
+
+# ── Modular AutoMod & Multi-Channel Logging ────────────────────────────
+
+
+async def get_all_module_configs(guild_id: int) -> dict[str, dict]:
+    """Return {module_key: {'enabled': bool, 'config': dict}} for a guild."""
+    import json
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT module_key, enabled, config_json FROM automod_module_configs WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+    out: dict[str, dict] = {}
+    for row in rows:
+        try:
+            cfg = json.loads(row["config_json"] or "{}")
+        except Exception:
+            cfg = {}
+        out[row["module_key"]] = {"enabled": bool(row["enabled"]), "config": cfg}
+    return out
+
+
+async def save_module_config(guild_id: int, module_key: str, enabled: bool, config: dict) -> None:
+    """Upsert a single AutoMod/Special-Channel module configuration."""
+    import json
+
+    payload = json.dumps(config, separators=(",", ":"))
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO automod_module_configs (guild_id, module_key, enabled, config_json)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id, module_key) DO UPDATE SET
+                enabled = excluded.enabled,
+                config_json = excluded.config_json
+            """,
+            (guild_id, module_key, 1 if enabled else 0, payload),
+        )
+        await db.commit()
+
+
+async def get_log_routes(guild_id: int) -> dict[str, int]:
+    """Return {log_key: channel_id} for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT log_key, channel_id FROM guild_log_routes WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+    return {row["log_key"]: int(row["channel_id"]) for row in rows}
+
+
+async def set_log_route(guild_id: int, log_key: str, channel_id: int | None) -> None:
+    """Set or clear a logging channel route for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        if channel_id is None:
+            await db.execute(
+                "DELETE FROM guild_log_routes WHERE guild_id = ? AND log_key = ?",
+                (guild_id, log_key),
+            )
+        else:
+            await db.execute(
+                """
+                INSERT INTO guild_log_routes (guild_id, log_key, channel_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, log_key) DO UPDATE SET channel_id = excluded.channel_id
+                """,
+                (guild_id, log_key, channel_id),
+            )
+        await db.commit()

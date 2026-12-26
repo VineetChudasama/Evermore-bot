@@ -1435,99 +1435,87 @@ class Voice(commands.Cog):
     async def vc_sub_delete(self, ctx: commands.Context) -> None:
         await self._handle_delete(ctx)
 
-    # ── Slash VC Commands ──────────────────────────────────────────────────
+    # ── Slash VC Command Group (`/vc <action>`) ───────────────────────────
 
-    @app_commands.command(name="hide", description="Hide your temporary voice channel from @everyone.")
-    @app_commands.guild_only()
+    vc_slash = app_commands.Group(
+        name="vc",
+        description="Manage your temporary voice channel.",
+        guild_only=True,
+    )
+
+    @vc_slash.command(name="hide", description="Hide your temporary voice channel from @everyone.")
     async def slash_vc_hide(self, interaction: discord.Interaction) -> None:
         await self._handle_toggle(interaction, "hide", True)
 
-    @app_commands.command(name="visible", description="Make your temporary voice channel visible to @everyone.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="visible", description="Make your temporary voice channel visible to @everyone.")
     async def slash_vc_visible(self, interaction: discord.Interaction) -> None:
         await self._handle_toggle(interaction, "hide", False)
 
-    @app_commands.command(name="vclock", description="Lock your temporary voice channel so @everyone cannot join.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="lock", description="Lock your temporary voice channel so @everyone cannot join.")
     async def slash_vc_lock(self, interaction: discord.Interaction) -> None:
         await self._handle_toggle(interaction, "lock", True)
 
-    @app_commands.command(name="vcunlock", description="Unlock your temporary voice channel.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="unlock", description="Unlock your temporary voice channel.")
     async def slash_vc_unlock(self, interaction: discord.Interaction) -> None:
         await self._handle_toggle(interaction, "lock", False)
 
-    @app_commands.command(name="vcchat", description="Toggle locking or opening text chat in your temporary VC.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="chat", description="Toggle locking or opening text chat in your temporary VC.")
     async def slash_vc_chat(self, interaction: discord.Interaction) -> None:
         await self._handle_toggle(interaction, "chat", None)
 
-    @app_commands.command(name="trust", description="Allow a member to join, view, and chat in your temporary VC.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="trust", description="Allow a member to join, view, and chat in your temporary VC.")
     async def slash_vc_trust(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await self._handle_member_action(interaction, member, "trust")
 
-    @app_commands.command(name="untrust", description="Remove trust permissions for a member in your temporary VC.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="untrust", description="Remove trust permissions for a member in your temporary VC.")
     async def slash_vc_untrust(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await self._handle_member_action(interaction, member, "untrust")
 
-    @app_commands.command(name="block", description="Block and disconnect a member from your temporary VC.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="block", description="Block and disconnect a member from your temporary VC.")
     async def slash_vc_block(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await self._handle_member_action(interaction, member, "block")
 
-    @app_commands.command(name="unblock", description="Unblock a member from your temporary VC.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="unblock", description="Unblock a member from your temporary VC.")
     async def slash_vc_unblock(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await self._handle_member_action(interaction, member, "unblock")
 
-    @app_commands.command(name="vckick", description="Disconnect a member from your temporary VC.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="kick", description="Disconnect a member from your temporary VC.")
     async def slash_vc_kick(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await self._handle_member_action(interaction, member, "kick")
 
-    @app_commands.command(name="invite", description="Send a temporary VC invite to a member and grant access.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="invite", description="Send a temporary VC invite to a member and grant access.")
     async def slash_vc_invite(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await self._handle_member_action(interaction, member, "invite")
 
-    @app_commands.command(name="transfer", description="Transfer ownership of your temporary VC to another member.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="transfer", description="Transfer ownership of your temporary VC to another member.")
     async def slash_vc_transfer(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await self._handle_member_action(interaction, member, "transfer")
 
-    @app_commands.command(name="rename", description="Rename your temporary voice channel.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="rename", description="Rename your temporary voice channel.")
     async def slash_vc_rename(self, interaction: discord.Interaction, name: str) -> None:
         await self._handle_rename(interaction, name)
 
-    @app_commands.command(name="limit", description="Set the member limit (0 = unlimited) for your temporary VC.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="limit", description="Set the member limit (0 = unlimited) for your temporary VC.")
     async def slash_vc_limit(self, interaction: discord.Interaction, limit: app_commands.Range[int, 0, 99]) -> None:
         await self._handle_limit(interaction, limit)
 
-    @app_commands.command(name="claim", description="Claim ownership of an abandoned temporary VC.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="claim", description="Claim ownership of an abandoned temporary VC.")
     async def slash_vc_claim(self, interaction: discord.Interaction) -> None:
         await self._handle_claim(interaction)
 
-    @app_commands.command(name="vcregion", description="Change the voice server region of your temporary VC.")
+    @vc_slash.command(name="region", description="Change the voice server region of your temporary VC.")
     @app_commands.choices(region=[
         app_commands.Choice(name=label, value=val)
         for label, val in VCRegionView.REGIONS
     ])
-    @app_commands.guild_only()
     async def slash_vc_region(self, interaction: discord.Interaction, region: app_commands.Choice[str]) -> None:
         await self._handle_region(interaction, region.value)
 
-    @app_commands.command(name="vcdelete", description="Delete your temporary voice channel.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="delete", description="Delete your temporary voice channel.")
     async def slash_vc_delete(self, interaction: discord.Interaction) -> None:
         await self._handle_delete(interaction)
 
-    @app_commands.command(name="vcstatus", description="Show whether your VC is hidden/visible, locked/open, and its limit.")
-    @app_commands.guild_only()
+    @vc_slash.command(name="status", description="Show whether your VC is hidden/visible, locked/open, and its limit.")
     async def slash_vc_status(self, interaction: discord.Interaction) -> None:
         await self._handle_status(interaction)
 
