@@ -900,8 +900,7 @@ class Community(commands.Cog):
         winners: list[int] | None = None,
     ) -> discord.Embed:
         stats = await get_giveaway_stats(record["message_id"])
-        entry_set = set(entries)
-        part_stats = [s for s in stats if s["user_id"] in entry_set]
+        part_stats = stats
         by_user = {s["user_id"]: s for s in stats}
 
         total_msgs = sum(s["messages_count"] for s in part_stats)
@@ -1284,19 +1283,19 @@ class Community(commands.Cog):
 
         if track_mode == "messages":
             part_stats = sorted(
-                (s for s in stats if s["user_id"] in entry_set and s["messages_count"] > 0),
+                (s for s in stats if s["messages_count"] > 0),
                 key=lambda s: s["messages_count"],
                 reverse=True,
             )
         elif track_mode == "invites":
             part_stats = sorted(
-                (s for s in stats if s["user_id"] in entry_set and s["invites_count"] > 0),
+                (s for s in stats if s["invites_count"] > 0),
                 key=lambda s: s["invites_count"],
                 reverse=True,
             )
         else:
             part_stats = sorted(
-                (s for s in stats if s["user_id"] in entry_set and (s["messages_count"] > 0 or s["invites_count"] > 0)),
+                (s for s in stats if (s["messages_count"] > 0 or s["invites_count"] > 0)),
                 key=lambda s: (s["messages_count"], s["invites_count"]),
                 reverse=True,
             )
@@ -1315,7 +1314,7 @@ class Community(commands.Cog):
                 lines.append(f"{prefix}  <@{s['user_id']}> — {stat_txt}")
             desc_lb = "\n".join(lines)
         else:
-            desc_lb = "*No tracked participant activity recorded yet.*"
+            desc_lb = "*No tracked activity recorded yet for this giveaway window.*"
 
         t_start = float(record.get("track_start") or 0)
         t_end = float(record.get("track_end") or record.get("ends_at") or 0)
