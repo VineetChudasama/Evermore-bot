@@ -1539,8 +1539,8 @@ class Community(commands.Cog):
         mode_text = "🚫 Exclude Selected Channels" if mode == "exclude" else "✅ Count Only Selected Channels"
         ch_text = ", ".join(f"<#{cid}>" for cid in cids) if cids else "`None`"
         embed = make_embed(
-            "📊  Message Tracking Settings",
-            "Configure how Evermore counts member messages in this server.",
+            "📊  Tracking Config Panel",
+            "Choose which channels are included or excluded for **server message tracking** (`/messages`) and **giveaway tracking** (`/gwy_lb`).",
             discord.Color.green() if enabled else discord.Color.dark_grey(),
         )
         embed.add_field(name="Status", value="🟢 Enabled" if enabled else "🔴 Disabled", inline=True)
@@ -1611,7 +1611,7 @@ class Community(commands.Cog):
             return
         await ctx.reply(embed=await self._build_message_lb_embed(ctx.guild), mention_author=False)
 
-    @app_commands.command(name="msgtracking", description="Configure message tracking (enable/disable, exclude or include channels).")
+    @app_commands.command(name="msgtracking", description="Open the tracking config panel to choose channels to include or exclude.")
     @app_commands.guild_only()
     async def msgtracking(self, interaction: discord.Interaction) -> None:
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
@@ -1623,7 +1623,15 @@ class Community(commands.Cog):
         view = MessageTrackingView(self, interaction.guild, interaction.user.id, cfg)
         await interaction.response.send_message(embed=self._build_msg_tracking_embed(cfg), view=view, ephemeral=True)
 
-    @commands.command(name="msgtracking", aliases=["trackmessages", "msgconfig", "msgsettings"])
+    @app_commands.command(name="tracking_config", description="Open the tracking config panel to choose channels to include or exclude.")
+    @app_commands.guild_only()
+    async def tracking_config(self, interaction: discord.Interaction) -> None:
+        await self.msgtracking.callback(self, interaction)
+
+    @commands.command(
+        name="msgtracking",
+        aliases=["trackmessages", "msgconfig", "msgsettings", "trackingconfig", "trackconfig", "tracking"],
+    )
     @commands.guild_only()
     async def prefix_msgtracking(self, ctx: commands.Context) -> None:
         if not ctx.guild or not isinstance(ctx.author, discord.Member):
