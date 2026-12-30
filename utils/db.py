@@ -1054,6 +1054,22 @@ async def set_giveaway_channel_config(giveaway_id: int, channel_mode: str, chann
         await db.commit()
 
 
+async def set_giveaway_track_mode(giveaway_id: int, track_mode: str, now_ts: float) -> None:
+    """Update per-giveaway tracking type (both/messages/invites), linking window if not yet set."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            UPDATE giveaways
+            SET track_mode = ?,
+                track_start = CASE WHEN track_end <= 0 THEN ? ELSE track_start END,
+                track_end = CASE WHEN track_end <= 0 THEN ends_at ELSE track_end END
+            WHERE message_id = ?
+            """,
+            (track_mode, now_ts, giveaway_id),
+        )
+        await db.commit()
+
+
 async def increment_giveaway_stat(
     giveaway_id: int,
     guild_id: int,

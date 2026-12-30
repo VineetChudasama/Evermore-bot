@@ -43,6 +43,7 @@ from utils.db import (
     save_module_config,
     set_afk,
     set_giveaway_channel_config,
+    set_giveaway_track_mode,
     update_guild_setting,
 )
 from utils.helpers import DEFAULT_MOD_ROLE_ID, check_mod_access, check_prefix_mod_access, make_embed, pad_lines, parse_duration
@@ -584,13 +585,19 @@ class GiveawayLBSelectView(discord.ui.View):
 
 
 class GiveawayTrackingConfigView(discord.ui.View):
-    """Interactive channel config panel for a specific giveaway."""
+    """Interactive channel & tracking-type config panel for a specific giveaway."""
 
     MODE_ORDER = ("inherit", "include", "exclude")
     MODE_LABELS = {
         "inherit": "🌐 Server Default",
         "include": "✅ Count Only Selected",
         "exclude": "🚫 Exclude Selected",
+    }
+    TRACK_ORDER = ("both", "messages", "invites")
+    TRACK_LABELS = {
+        "both": "📊 Both (Msgs & Invites)",
+        "messages": "💬 Messages Only",
+        "invites": "📩 Invites Only",
     }
 
     def __init__(self, cog: "Community", guild: discord.Guild, record: dict, author_id: int) -> None:
@@ -601,6 +608,7 @@ class GiveawayTrackingConfigView(discord.ui.View):
         self.guild = guild
         self.record = dict(record)
         self.author_id = author_id
+        self.track_mode = str(record.get("track_mode") or "both")
         self.channel_mode = str(record.get("track_channel_mode") or "inherit")
         try:
             self.channel_ids = [int(x) for x in json.loads(record.get("track_channel_ids") or "[]")]
@@ -616,6 +624,14 @@ class GiveawayTrackingConfigView(discord.ui.View):
 
     def _rebuild(self) -> None:
         self.clear_items()
+        btn_track = discord.ui.Button(
+            label=f"Tracking: {self.TRACK_LABELS.get(self.track_mode, self.track_mode)}",
+            style=discord.ButtonStyle.success,
+            row=0,
+        )
+        btn_track.callback = self._on_cycle_track  # type: ignore[method-assign]
+        self.add_item(btn_track)
+
         btn_mode = discord.ui.Button(
             label=f"Channel Mode: {self.MODE_LABELS.get(self.channel_mode, self.channel_mode)}",
             style=discord.ButtonStyle.primary,
@@ -640,11 +656,11 @@ class GiveawayTrackingConfigView(discord.ui.View):
 
     def build_embed(self) -> discord.Embed:
         ch_txt = ", ".join(f"<#{cid}>" for cid in self.channel_ids) if self.channel_ids else "`None`"
-        t_mode = str(self.record.get("track_mode") or "both")
         embed = make_embed(
             f"⚙️  Giveaway Tracking Config  •  {self.record['prize']}",
             pad_lines(
-                f"🆔 **Giveaway ID:** `{self.record['message_id']}`   •   **Tracking:** `{t_mode}`",
+                f"🆔 **Giveaway ID:** `{self.record['message_id']}`",
+                f"📊 **Tracking:** **{self.TRACK_LABELS.get(self.track_mode, self.track_mode)}**",
                 f"📡 **Channel Mode:** **{self.MODE_LABELS.get(self.channel_mode, self.channel_mode)}**",
             ),
             discord.Color.teal(),
@@ -655,6 +671,13 @@ class GiveawayTrackingConfigView(discord.ui.View):
 
     async def _save_and_refresh(self, interaction: discord.Interaction) -> None:
         await set_giveaway_channel_config(self.record["message_id"], self.channel_mode, self.channel_ids)
+        self._rebuild()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_cycle_track(self, interaction: discord.Interaction) -> None:
+        idx = self.TRACK_ORDER.index(self.track_mode) if self.track_mode in self.TRACK_ORDER else 0
+        self.track_mode = self.TRACK_ORDER[(idx + 1) % len(self.TRACK_ORDER)]
+        await set_giveaway_track_mode(self.record["message_id"], self.track_mode, time.time())
         self._rebuild()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
