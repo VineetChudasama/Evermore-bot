@@ -146,7 +146,9 @@ async def init_db() -> None:
                 ended INTEGER NOT NULL DEFAULT 0,
                 track_start REAL NOT NULL DEFAULT 0,
                 track_end REAL NOT NULL DEFAULT 0,
-                track_mode TEXT NOT NULL DEFAULT 'both'
+                track_mode TEXT NOT NULL DEFAULT 'both',
+                track_channel_mode TEXT NOT NULL DEFAULT 'inherit',
+                track_channel_ids TEXT NOT NULL DEFAULT '[]'
             )
             """
         )
@@ -154,6 +156,8 @@ async def init_db() -> None:
             "track_start REAL NOT NULL DEFAULT 0",
             "track_end REAL NOT NULL DEFAULT 0",
             "track_mode TEXT NOT NULL DEFAULT 'both'",
+            "track_channel_mode TEXT NOT NULL DEFAULT 'inherit'",
+            "track_channel_ids TEXT NOT NULL DEFAULT '[]'",
         ):
             try:
                 await db.execute(f"ALTER TABLE giveaways ADD COLUMN {col_def}")
@@ -996,17 +1000,21 @@ async def reset_member_invites(guild_id: int, member_id: int | None = None) -> i
 # ── Per-Giveaway Linked Tracking ───────────────────────────────────────
 
 
-async def get_active_tracking_giveaways(guild_id: int, now_ts: float, kind: str | None = None) -> list[int]:
-    """Return message_ids of active giveaways in guild_id whose counting window covers now_ts."""
+async def get_active_tracking_giveaways(guild_id: int, now_ts: float, kind: str | None = None) -> list[dict]:
+    """Return active tracking giveaways (message_id, track_channel_mode, track_channel_ids) in guild_id."""
+    import json
+
     mode_clause = ""
     if kind == "messages":
         mode_clause = "AND COALESCE(track_mode, 'both') IN ('both', 'messages')"
     elif kind == "invites":
         mode_clause = "AND COALESCE(track_mode, 'both') IN ('both', 'invites')"
     async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
         async with db.execute(
             f"""
-            SELECT message_id
+            SELECT message_id, COALESCE(track_channel_mode, 'inherit') AS track_channel_mode,
+                   COALESCE(track_channel_ids, '[]') AS track_channel_ids
             FROM giveaways
             WHERE guild_id = ?
               AND ended = 0
@@ -1017,7 +1025,33 @@ async def get_active_tracking_giveaways(guild_id: int, now_ts: float, kind: str 
             """,
             (guild_id, now_ts, now_ts),
         ) as cursor:
-            return [int(r[0]) for r in await cursor.fetchall()]
+            out: list[dict] = []
+            for r in await cursor.fetchall():
+                try:
+                    cids = [int(x) for x in json.loads(r["track_channel_ids"] or "[]")]
+                except Exception:
+                    cids = []
+                out.append(
+                    {
+                        "message_id": int(r["message_id"]),
+                        "track_channel_mode": str(r["track_channel_mode"] or "inherit"),
+                        "track_channel_ids": cids,
+                    }
+                )
+            return out
+
+
+async def set_giveaway_channel_config(giveaway_id: int, channel_mode: str, channel_ids: list[int]) -> None:
+    """Save per-giveaway channel include/exclude/inherit configuration."""
+    import json
+
+    payload = json.dumps(channel_ids, separators=(",", ":"))
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE giveaways SET track_channel_mode = ?, track_channel_ids = ? WHERE message_id = ?",
+            (channel_mode, payload, giveaway_id),
+        )
+        await db.commit()
 
 
 async def increment_giveaway_stat(

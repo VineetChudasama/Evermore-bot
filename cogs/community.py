@@ -42,6 +42,7 @@ from utils.db import (
     save_member_invite,
     save_module_config,
     set_afk,
+    set_giveaway_channel_config,
     update_guild_setting,
 )
 from utils.helpers import DEFAULT_MOD_ROLE_ID, check_mod_access, check_prefix_mod_access, make_embed, pad_lines, parse_duration
@@ -582,6 +583,135 @@ class GiveawayLBSelectView(discord.ui.View):
         await interaction.response.edit_message(embed=embed, view=self)
 
 
+class GiveawayTrackingConfigView(discord.ui.View):
+    """Interactive channel config panel for a specific giveaway."""
+
+    MODE_ORDER = ("inherit", "include", "exclude")
+    MODE_LABELS = {
+        "inherit": "🌐 Server Default",
+        "include": "✅ Count Only Selected",
+        "exclude": "🚫 Exclude Selected",
+    }
+
+    def __init__(self, cog: "Community", guild: discord.Guild, record: dict, author_id: int) -> None:
+        super().__init__(timeout=180)
+        import json
+
+        self.cog = cog
+        self.guild = guild
+        self.record = dict(record)
+        self.author_id = author_id
+        self.channel_mode = str(record.get("track_channel_mode") or "inherit")
+        try:
+            self.channel_ids = [int(x) for x in json.loads(record.get("track_channel_ids") or "[]")]
+        except Exception:
+            self.channel_ids = []
+        self._rebuild()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Open your own panel with `/gwy_config`.", ephemeral=True)
+            return False
+        return True
+
+    def _rebuild(self) -> None:
+        self.clear_items()
+        btn_mode = discord.ui.Button(
+            label=f"Channel Mode: {self.MODE_LABELS.get(self.channel_mode, self.channel_mode)}",
+            style=discord.ButtonStyle.primary,
+            row=0,
+        )
+        btn_mode.callback = self._on_cycle_mode  # type: ignore[method-assign]
+        self.add_item(btn_mode)
+
+        btn_clear = discord.ui.Button(label="Clear Channels", emoji="🗑️", style=discord.ButtonStyle.danger, row=0)
+        btn_clear.callback = self._on_clear  # type: ignore[method-assign]
+        self.add_item(btn_clear)
+
+        ch_sel = discord.ui.ChannelSelect(
+            placeholder="Add channels for this giveaway...",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.voice, discord.ChannelType.forum, discord.ChannelType.news],
+            min_values=1,
+            max_values=15,
+            row=1,
+        )
+        ch_sel.callback = self._on_pick_channels  # type: ignore[method-assign]
+        self.add_item(ch_sel)
+
+    def build_embed(self) -> discord.Embed:
+        ch_txt = ", ".join(f"<#{cid}>" for cid in self.channel_ids) if self.channel_ids else "`None`"
+        t_mode = str(self.record.get("track_mode") or "both")
+        embed = make_embed(
+            f"⚙️  Giveaway Tracking Config  •  {self.record['prize']}",
+            pad_lines(
+                f"🆔 **Giveaway ID:** `{self.record['message_id']}`   •   **Tracking:** `{t_mode}`",
+                f"📡 **Channel Mode:** **{self.MODE_LABELS.get(self.channel_mode, self.channel_mode)}**",
+            ),
+            discord.Color.teal(),
+        )
+        embed.add_field(name=f"Selected Channels ({len(self.channel_ids)})", value=ch_txt[:1000], inline=False)
+        embed.set_footer(text="Server Default uses /tracking_config. Include counts ONLY selected channels; Exclude skips them.")
+        return embed
+
+    async def _save_and_refresh(self, interaction: discord.Interaction) -> None:
+        await set_giveaway_channel_config(self.record["message_id"], self.channel_mode, self.channel_ids)
+        self._rebuild()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_cycle_mode(self, interaction: discord.Interaction) -> None:
+        idx = self.MODE_ORDER.index(self.channel_mode) if self.channel_mode in self.MODE_ORDER else 0
+        self.channel_mode = self.MODE_ORDER[(idx + 1) % len(self.MODE_ORDER)]
+        await self._save_and_refresh(interaction)
+
+    async def _on_clear(self, interaction: discord.Interaction) -> None:
+        self.channel_ids = []
+        await self._save_and_refresh(interaction)
+
+    async def _on_pick_channels(self, interaction: discord.Interaction) -> None:
+        picked = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        self.channel_ids = list(dict.fromkeys([*self.channel_ids, *picked]))
+        if self.channel_mode == "inherit":
+            self.channel_mode = "include"
+        await self._save_and_refresh(interaction)
+
+
+class GiveawayConfigPickerView(discord.ui.View):
+    """Dropdown to pick an ongoing giveaway before opening its channel tracking config."""
+
+    def __init__(self, cog: "Community", guild: discord.Guild, giveaways: list[dict], author_id: int) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.guild = guild
+        self.author_id = author_id
+        options = [
+            discord.SelectOption(
+                label=str(g.get("prize") or "Giveaway")[:80],
+                value=str(g["message_id"]),
+                description=f"ID: {g['message_id']} • Mode: {g.get('track_channel_mode') or 'inherit'}"[:100],
+                emoji="⚙️",
+            )
+            for g in giveaways[:25]
+        ]
+        sel = discord.ui.Select(placeholder="Select a giveaway to configure...", options=options)
+        sel.callback = self._on_pick  # type: ignore[method-assign]
+        self.add_item(sel)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Open your own panel with `/gwy_config`.", ephemeral=True)
+            return False
+        return True
+
+    async def _on_pick(self, interaction: discord.Interaction) -> None:
+        mid = int(interaction.data["values"][0])  # type: ignore[index]
+        record = await get_giveaway(mid)
+        if not record or record.get("guild_id") != self.guild.id:
+            await interaction.response.send_message("Giveaway not found.", ephemeral=True)
+            return
+        view = GiveawayTrackingConfigView(self.cog, self.guild, record, self.author_id)
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+
+
 class Community(commands.Cog):
     """Giveaways, server role directory, welcome greetings, and emoji/sticker tools."""
 
@@ -670,8 +800,8 @@ class Community(commands.Cog):
         now_ts = time.time()
         await save_member_invite(guild.id, member.id, inviter_id, invite_code, join_source, now_ts)
         if join_source == "invite" and inviter_id:
-            for gwy_id in await get_active_tracking_giveaways(guild.id, now_ts, kind="invites"):
-                await increment_giveaway_stat(gwy_id, guild.id, inviter_id, invites=1)
+            for gwy in await get_active_tracking_giveaways(guild.id, now_ts, kind="invites"):
+                await increment_giveaway_stat(gwy["message_id"], guild.id, inviter_id, invites=1)
 
     def _schedule_giveaway(self, record: dict) -> None:
         msg_id = record["message_id"]
@@ -1057,6 +1187,64 @@ class Community(commands.Cog):
             f"📊 Linked **{mode_label}** tracking to giveaway **{record['prize']}** (`{message_id}`) {win_label}.",
             mention_author=False,
         )
+
+    @app_commands.command(name="gwy_config", description="Configure which channels to include or exclude for a specific giveaway.")
+    @app_commands.describe(message_id="Optional giveaway message ID (omit to pick from ongoing giveaways)")
+    @app_commands.guild_only()
+    async def gwy_config(self, interaction: discord.Interaction, message_id: str | None = None) -> None:
+        if not interaction.guild or not await check_mod_access(interaction):
+            return
+        if message_id:
+            try:
+                mid = int(message_id.strip())
+            except ValueError:
+                await interaction.response.send_message("Please provide a valid numeric giveaway message ID.", ephemeral=True)
+                return
+            record = await get_giveaway(mid)
+            if not record or record.get("guild_id") != interaction.guild.id:
+                await interaction.response.send_message("Giveaway not found for this server.", ephemeral=True)
+                return
+            view = GiveawayTrackingConfigView(self, interaction.guild, record, interaction.user.id)
+            await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
+            return
+
+        ongoing = await get_ongoing_giveaways(interaction.guild.id)
+        if not ongoing:
+            await interaction.response.send_message("No ongoing giveaways found in this server.", ephemeral=True)
+            return
+        picker = GiveawayConfigPickerView(self, interaction.guild, ongoing, interaction.user.id)
+        embed = make_embed(
+            "⚙️  Giveaway Channel Config",
+            "Select an ongoing giveaway below to configure its tracked channels.",
+            discord.Color.teal(),
+        )
+        await interaction.response.send_message(embed=embed, view=picker, ephemeral=True)
+
+    @commands.command(name="gwyconfig", aliases=["gwy_config", "gwytracking", "gwytrackconfig"])
+    @commands.guild_only()
+    async def prefix_gwyconfig(self, ctx: commands.Context, message_id: int | None = None) -> None:
+        if not ctx.guild or not await check_prefix_mod_access(ctx):
+            return
+        if message_id:
+            record = await get_giveaway(message_id)
+            if not record or record.get("guild_id") != ctx.guild.id:
+                await ctx.reply("Giveaway not found for this server.", delete_after=6, mention_author=False)
+                return
+            view = GiveawayTrackingConfigView(self, ctx.guild, record, ctx.author.id)
+            await ctx.reply(embed=view.build_embed(), view=view, mention_author=False)
+            return
+
+        ongoing = await get_ongoing_giveaways(ctx.guild.id)
+        if not ongoing:
+            await ctx.reply("No ongoing giveaways found in this server.", delete_after=6, mention_author=False)
+            return
+        picker = GiveawayConfigPickerView(self, ctx.guild, ongoing, ctx.author.id)
+        embed = make_embed(
+            "⚙️  Giveaway Channel Config",
+            "Select an ongoing giveaway below to configure its tracked channels.",
+            discord.Color.teal(),
+        )
+        await ctx.reply(embed=embed, view=picker, mention_author=False)
 
     async def _build_giveaway_lb_embed(
         self,
@@ -1747,19 +1935,31 @@ class Community(commands.Cog):
         if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
             return
 
-        # 0. Track message count respecting exclude / include-only channel settings
+        # 0. Track message count respecting server-wide and per-giveaway channel settings
         msg_cfg = await self._get_msg_tracking_cfg(message.guild.id)
+        ch_id = message.channel.id
+        parent_id = getattr(message.channel, "parent_id", None)
+
+        global_counted = False
         if msg_cfg.get("enabled", True):
-            ch_id = message.channel.id
-            parent_id = getattr(message.channel, "parent_id", None)
             listed = set(msg_cfg.get("channel_ids", []))
             in_list = (ch_id in listed) or (parent_id is not None and parent_id in listed)
             mode = msg_cfg.get("mode", "exclude")
             if (mode == "exclude" and not in_list) or (mode == "include" and in_list):
+                global_counted = True
                 await increment_member_message(message.guild.id, message.author.id)
-                now_ts = time.time()
-                for gwy_id in await get_active_tracking_giveaways(message.guild.id, now_ts, kind="messages"):
-                    await increment_giveaway_stat(gwy_id, message.guild.id, message.author.id, messages=1)
+
+        now_ts = time.time()
+        for gwy in await get_active_tracking_giveaways(message.guild.id, now_ts, kind="messages"):
+            g_mode = gwy["track_channel_mode"]
+            if g_mode == "inherit":
+                should_count = global_counted
+            else:
+                g_listed = set(gwy["track_channel_ids"])
+                in_g = (ch_id in g_listed) or (parent_id is not None and parent_id in g_listed)
+                should_count = (g_mode == "include" and in_g) or (g_mode == "exclude" and not in_g)
+            if should_count:
+                await increment_giveaway_stat(gwy["message_id"], message.guild.id, message.author.id, messages=1)
 
         # 1. Check if the message author just returned from AFK
         existing_afk = await get_afk(message.guild.id, message.author.id)
