@@ -17,16 +17,19 @@ from utils.db import (
     add_giveaway_entry,
     create_giveaway,
     get_active_giveaways,
+    get_active_tracking_giveaways,
     get_afk,
     get_all_module_configs,
     get_giveaway,
     get_giveaway_entries,
+    get_giveaway_stats,
     get_guild_settings,
     get_invite_leaderboard,
     get_inviter_members,
     get_member_invite,
     get_member_message_count,
     get_message_leaderboard,
+    increment_giveaway_stat,
     increment_member_message,
     mark_giveaway_ended,
     pop_afk,
@@ -625,7 +628,11 @@ class Community(commands.Cog):
             except (discord.Forbidden, discord.HTTPException):
                 pass
 
-        await save_member_invite(guild.id, member.id, inviter_id, invite_code, join_source, time.time())
+        now_ts = time.time()
+        await save_member_invite(guild.id, member.id, inviter_id, invite_code, join_source, now_ts)
+        if join_source == "invite" and inviter_id:
+            for gwy_id in await get_active_tracking_giveaways(guild.id, now_ts):
+                await increment_giveaway_stat(gwy_id, guild.id, inviter_id, invites=1)
 
     def _schedule_giveaway(self, record: dict) -> None:
         msg_id = record["message_id"]
@@ -685,11 +692,81 @@ class Community(commands.Cog):
         else:
             await channel.send(f"<a:Delhi_Gift:1580113346500362292> Giveaway for **{record['prize']}** ended with no entries.")
 
+        report_embed = await self._build_giveaway_report_embed(channel.guild, record, entries, winners)
+        try:
+            await channel.send(embed=report_embed)
+        except discord.HTTPException:
+            pass
+
+    async def _build_giveaway_report_embed(
+        self,
+        guild: discord.Guild,
+        record: dict,
+        entries: list[int],
+        winners: list[int] | None = None,
+    ) -> discord.Embed:
+        stats = await get_giveaway_stats(record["message_id"])
+        entry_set = set(entries)
+        part_stats = [s for s in stats if s["user_id"] in entry_set]
+        by_user = {s["user_id"]: s for s in stats}
+
+        total_msgs = sum(s["messages_count"] for s in part_stats)
+        total_invs = sum(s["invites_count"] for s in part_stats)
+        t_start = float(record.get("track_start") or 0)
+        t_end = float(record.get("track_end") or record.get("ends_at") or 0)
+        window_str = (
+            f"<t:{int(t_start)}:t> → <t:{int(t_end)}:t>"
+            if t_start > 0 and t_end > 0
+            else "Giveaway duration"
+        )
+
+        embed = make_embed(
+            f"📊  Giveaway Activity Report  •  {record['prize']}",
+            pad_lines(
+                f"🆔 **Giveaway ID:** `{record['message_id']}`",
+                f"⏱️ **Counting Window:** {window_str}",
+                f"🎟️ **Participants:** **{len(entries)}**   •   💬 **Messages:** **{total_msgs:,}**   •   📩 **Invites:** **{total_invs:,}**",
+            ),
+            discord.Color.blurple(),
+        )
+
+        if winners:
+            win_lines = []
+            for uid in winners:
+                st = by_user.get(uid, {"messages_count": 0, "invites_count": 0})
+                win_lines.append(
+                    f"🏆 <@{uid}> — **{st['messages_count']:,}** msgs • **{st['invites_count']:,}** invites"
+                )
+            embed.add_field(name="Winner Stats (During Giveaway)", value="\n".join(win_lines), inline=False)
+
+        top_msgs = sorted((s for s in part_stats if s["messages_count"] > 0), key=lambda s: s["messages_count"], reverse=True)[:5]
+        if top_msgs:
+            embed.add_field(
+                name="💬 Top Participants (Messages)",
+                value="\n".join(f"`{i}.` <@{s['user_id']}> — **{s['messages_count']:,}**" for i, s in enumerate(top_msgs, 1)),
+                inline=True,
+            )
+
+        top_invs = sorted((s for s in part_stats if s["invites_count"] > 0), key=lambda s: s["invites_count"], reverse=True)[:5]
+        if top_invs:
+            embed.add_field(
+                name="📩 Top Participants (Invites)",
+                value="\n".join(f"`{i}.` <@{s['user_id']}> — **{s['invites_count']:,}**" for i, s in enumerate(top_invs, 1)),
+                inline=True,
+            )
+
+        if not top_msgs and not top_invs:
+            embed.add_field(name="Activity", value="*No participant messages or invites recorded during this window.*", inline=False)
+
+        embed.set_footer(text=f"Server: {guild.name} • Evermore Giveaway Tracker")
+        return embed
+
     @app_commands.command(name="giveaway", description="Start an interactive giveaway (e.g. 10m, 2h, 1d).")
     @app_commands.describe(
         duration="Format: m=minutes, h=hours, d=days, mon=months, y=years (e.g. 10m, 2h, 1d)",
         winners="Number of winners (1-10)",
         prize="What you are giving away",
+        track_duration="Optional custom counting window (e.g. 30m, 1h). Defaults to giveaway duration.",
     )
     @app_commands.guild_only()
     async def giveaway(
@@ -698,6 +775,7 @@ class Community(commands.Cog):
         duration: str,
         winners: app_commands.Range[int, 1, 10],
         prize: str,
+        track_duration: str | None = None,
     ) -> None:
         if not await check_mod_access(interaction):
             return
@@ -713,8 +791,26 @@ class Community(commands.Cog):
             return
 
         delta, label = parsed
-        end_dt = discord.utils.utcnow() + delta
+        now_dt = discord.utils.utcnow()
+        now_ts = now_dt.timestamp()
+        end_dt = now_dt + delta
         ends_ts = end_dt.timestamp()
+
+        if track_duration:
+            t_parsed = parse_duration(track_duration)
+            if not t_parsed:
+                await interaction.response.send_message(
+                    "Invalid `track_duration`. Use `m`, `h`, `d` — e.g. `30m`, `1h`.",
+                    ephemeral=True,
+                )
+                return
+            t_delta, t_label = t_parsed
+            track_end_dt = now_dt + t_delta
+            track_end_ts = track_end_dt.timestamp()
+            track_str = f"{discord.utils.format_dt(track_end_dt, style='R')} ({t_label})"
+        else:
+            track_end_ts = ends_ts
+            track_str = f"Full giveaway duration ({label})"
 
         embed = make_embed(
             "<a:Delhi_Gift:1580113346500362292>  EVERMORE GIVEAWAY",
@@ -732,6 +828,7 @@ class Community(commands.Cog):
             value=pad_lines(
                 f"🏆  **Winners:** **{winners}**",
                 f"⏱️  **Ends:** {discord.utils.format_dt(end_dt, style='R')} ({label})",
+                f"📊  **Activity Count:** {track_str}",
                 f"<:bluecrown:1580113392826458153>  **Hosted By:** {interaction.user.mention}",
                 "<a:IND_Pin:1580113410605977620>  **Status:** 🟢 **Open**\n\u200b",
             ),
@@ -751,6 +848,8 @@ class Community(commands.Cog):
             prize,
             winners,
             ends_ts,
+            track_start=now_ts,
+            track_end=track_end_ts,
         )
         self._schedule_giveaway(
             {
@@ -759,6 +858,36 @@ class Community(commands.Cog):
                 "ends_at": ends_ts,
             }
         )
+
+    @app_commands.command(name="gwy_report", description="View the linked message & invite counting report for a giveaway.")
+    @app_commands.describe(message_id="The message ID of the giveaway")
+    @app_commands.guild_only()
+    async def gwy_report(self, interaction: discord.Interaction, message_id: str) -> None:
+        if not interaction.guild or not await check_mod_access(interaction):
+            return
+        try:
+            mid = int(message_id.strip())
+        except ValueError:
+            await interaction.response.send_message("Please provide a valid numeric giveaway message ID.", ephemeral=True)
+            return
+        record = await get_giveaway(mid)
+        if not record or record.get("guild_id") != interaction.guild.id:
+            await interaction.response.send_message("Giveaway not found for this server.", ephemeral=True)
+            return
+        entries = await get_giveaway_entries(mid)
+        await interaction.response.send_message(embed=await self._build_giveaway_report_embed(interaction.guild, record, entries))
+
+    @commands.command(name="gwyreport", aliases=["gwy_report", "giveawayreport"])
+    @commands.guild_only()
+    async def prefix_gwyreport(self, ctx: commands.Context, message_id: int) -> None:
+        if not ctx.guild or not await check_prefix_mod_access(ctx):
+            return
+        record = await get_giveaway(message_id)
+        if not record or record.get("guild_id") != ctx.guild.id:
+            await ctx.reply("Giveaway not found for this server.", delete_after=6, mention_author=False)
+            return
+        entries = await get_giveaway_entries(message_id)
+        await ctx.reply(embed=await self._build_giveaway_report_embed(ctx.guild, record, entries), mention_author=False)
 
     @app_commands.command(name="reroll", description="Pick a new winner for an ended giveaway by message ID.")
     @app_commands.describe(message_id="The message ID of the giveaway")
@@ -1301,6 +1430,9 @@ class Community(commands.Cog):
             mode = msg_cfg.get("mode", "exclude")
             if (mode == "exclude" and not in_list) or (mode == "include" and in_list):
                 await increment_member_message(message.guild.id, message.author.id)
+                now_ts = time.time()
+                for gwy_id in await get_active_tracking_giveaways(message.guild.id, now_ts):
+                    await increment_giveaway_stat(gwy_id, message.guild.id, message.author.id, messages=1)
 
         # 1. Check if the message author just returned from AFK
         existing_afk = await get_afk(message.guild.id, message.author.id)

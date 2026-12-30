@@ -143,10 +143,20 @@ async def init_db() -> None:
                 prize TEXT NOT NULL,
                 winners_count INTEGER NOT NULL DEFAULT 1,
                 ends_at REAL NOT NULL,
-                ended INTEGER NOT NULL DEFAULT 0
+                ended INTEGER NOT NULL DEFAULT 0,
+                track_start REAL NOT NULL DEFAULT 0,
+                track_end REAL NOT NULL DEFAULT 0
             )
             """
         )
+        for col_def in (
+            "track_start REAL NOT NULL DEFAULT 0",
+            "track_end REAL NOT NULL DEFAULT 0",
+        ):
+            try:
+                await db.execute(f"ALTER TABLE giveaways ADD COLUMN {col_def}")
+            except Exception:
+                pass
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS giveaway_entries (
@@ -216,6 +226,18 @@ async def init_db() -> None:
                 member_id INTEGER NOT NULL,
                 message_count INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (guild_id, member_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS giveaway_stats (
+                giveaway_id INTEGER NOT NULL,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                messages_count INTEGER NOT NULL DEFAULT 0,
+                invites_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (giveaway_id, user_id)
             )
             """
         )
@@ -351,15 +373,18 @@ async def create_giveaway(
     prize: str,
     winners_count: int,
     ends_at: float,
+    track_start: float = 0.0,
+    track_end: float = 0.0,
 ) -> None:
     """Persist a newly created giveaway."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
-            INSERT INTO giveaways (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at, ended)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+            INSERT INTO giveaways
+                (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at, ended, track_start, track_end)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
-            (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at),
+            (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at, track_start, track_end),
         )
         await db.commit()
 
@@ -963,3 +988,63 @@ async def reset_member_invites(guild_id: int, member_id: int | None = None) -> i
             )
         await db.commit()
         return cursor.rowcount or 0
+
+
+# ── Per-Giveaway Linked Tracking ───────────────────────────────────────
+
+
+async def get_active_tracking_giveaways(guild_id: int, now_ts: float) -> list[int]:
+    """Return message_ids of active giveaways in guild_id whose counting window covers now_ts."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            """
+            SELECT message_id
+            FROM giveaways
+            WHERE guild_id = ?
+              AND ended = 0
+              AND track_end > 0
+              AND track_start <= ?
+              AND ? <= track_end
+            """,
+            (guild_id, now_ts, now_ts),
+        ) as cursor:
+            return [int(r[0]) for r in await cursor.fetchall()]
+
+
+async def increment_giveaway_stat(
+    giveaway_id: int,
+    guild_id: int,
+    user_id: int,
+    *,
+    messages: int = 0,
+    invites: int = 0,
+) -> None:
+    """Increment per-giveaway message or invite count for a user."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO giveaway_stats (giveaway_id, guild_id, user_id, messages_count, invites_count)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(giveaway_id, user_id) DO UPDATE SET
+                messages_count = giveaway_stats.messages_count + excluded.messages_count,
+                invites_count = giveaway_stats.invites_count + excluded.invites_count
+            """,
+            (giveaway_id, guild_id, user_id, messages, invites),
+        )
+        await db.commit()
+
+
+async def get_giveaway_stats(giveaway_id: int) -> list[dict]:
+    """Return all tracked user stats for a specific giveaway."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT user_id, messages_count, invites_count
+            FROM giveaway_stats
+            WHERE giveaway_id = ?
+            ORDER BY (messages_count + invites_count) DESC
+            """,
+            (giveaway_id,),
+        ) as cursor:
+            return [dict(r) for r in await cursor.fetchall()]
