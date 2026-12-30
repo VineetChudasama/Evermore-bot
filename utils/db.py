@@ -209,6 +209,16 @@ async def init_db() -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS member_messages (
+                guild_id INTEGER NOT NULL,
+                member_id INTEGER NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, member_id)
+            )
+            """
+        )
         await db.commit()
 
 
@@ -870,3 +880,86 @@ async def set_log_route(guild_id: int, log_key: str, channel_id: int | None) -> 
                 (guild_id, log_key, channel_id),
             )
         await db.commit()
+
+
+# ── Message Tracking & Resets ──────────────────────────────────────────
+
+
+async def increment_member_message(guild_id: int, member_id: int) -> None:
+    """Increment a member's tracked message count by 1."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO member_messages (guild_id, member_id, message_count)
+            VALUES (?, ?, 1)
+            ON CONFLICT(guild_id, member_id) DO UPDATE SET
+                message_count = member_messages.message_count + 1
+            """,
+            (guild_id, member_id),
+        )
+        await db.commit()
+
+
+async def get_member_message_count(guild_id: int, member_id: int) -> tuple[int, int | None]:
+    """Return (message_count, 1-based rank or None) for a member in a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT message_count FROM member_messages WHERE guild_id = ? AND member_id = ?",
+            (guild_id, member_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        count = int(row[0]) if row else 0
+        if count <= 0:
+            return 0, None
+        async with db.execute(
+            "SELECT COUNT(*) FROM member_messages WHERE guild_id = ? AND message_count > ?",
+            (guild_id, count),
+        ) as cursor:
+            higher = await cursor.fetchone()
+        rank = (int(higher[0]) if higher else 0) + 1
+        return count, rank
+
+
+async def get_message_leaderboard(guild_id: int, limit: int = 15) -> list[tuple[int, int]]:
+    """Return top (member_id, message_count) pairs for a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            """
+            SELECT member_id, message_count
+            FROM member_messages
+            WHERE guild_id = ? AND message_count > 0
+            ORDER BY message_count DESC
+            LIMIT ?
+            """,
+            (guild_id, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [(int(r[0]), int(r[1])) for r in rows]
+
+
+async def reset_member_messages(guild_id: int, member_id: int | None = None) -> int:
+    """Reset message count to 0 for one member or all members in a guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        if member_id is None:
+            cursor = await db.execute("DELETE FROM member_messages WHERE guild_id = ?", (guild_id,))
+        else:
+            cursor = await db.execute(
+                "DELETE FROM member_messages WHERE guild_id = ? AND member_id = ?",
+                (guild_id, member_id),
+            )
+        await db.commit()
+        return cursor.rowcount or 0
+
+
+async def reset_member_invites(guild_id: int, member_id: int | None = None) -> int:
+    """Reset tracked invites for one inviter or the entire guild."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        if member_id is None:
+            cursor = await db.execute("DELETE FROM member_invites WHERE guild_id = ?", (guild_id,))
+        else:
+            cursor = await db.execute(
+                "DELETE FROM member_invites WHERE guild_id = ? AND inviter_id = ?",
+                (guild_id, member_id),
+            )
+        await db.commit()
+        return cursor.rowcount or 0

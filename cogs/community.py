@@ -18,16 +18,23 @@ from utils.db import (
     create_giveaway,
     get_active_giveaways,
     get_afk,
+    get_all_module_configs,
     get_giveaway,
     get_giveaway_entries,
     get_guild_settings,
     get_invite_leaderboard,
     get_inviter_members,
     get_member_invite,
+    get_member_message_count,
+    get_message_leaderboard,
+    increment_member_message,
     mark_giveaway_ended,
     pop_afk,
     remove_giveaway_entry,
+    reset_member_invites,
+    reset_member_messages,
     save_member_invite,
+    save_module_config,
     set_afk,
     update_guild_setting,
 )
@@ -455,6 +462,84 @@ WELCOME_FALLBACKS = [
 ]
 
 
+class MessageTrackingView(discord.ui.View):
+    """Interactive panel to configure message tracking channels & mode."""
+
+    def __init__(self, cog: "Community", guild: discord.Guild, author_id: int, cfg: dict) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.guild = guild
+        self.author_id = author_id
+        self.cfg = dict(cfg)
+        self._rebuild()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Open your own panel with `/msgtracking`.", ephemeral=True)
+            return False
+        return True
+
+    def _rebuild(self) -> None:
+        self.clear_items()
+        enabled = self.cfg.get("enabled", True)
+        mode = self.cfg.get("mode", "exclude")
+
+        btn_toggle = discord.ui.Button(
+            label="Tracking: ON" if enabled else "Tracking: OFF",
+            emoji="🟢" if enabled else "🔴",
+            style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.danger,
+            row=0,
+        )
+        btn_toggle.callback = self._on_toggle  # type: ignore[method-assign]
+        self.add_item(btn_toggle)
+
+        btn_mode = discord.ui.Button(
+            label="Mode: Exclude Channels" if mode == "exclude" else "Mode: Count Only Selected",
+            emoji="🚫" if mode == "exclude" else "✅",
+            style=discord.ButtonStyle.primary,
+            row=0,
+        )
+        btn_mode.callback = self._on_mode  # type: ignore[method-assign]
+        self.add_item(btn_mode)
+
+        btn_clear = discord.ui.Button(label="Clear Channels", emoji="🗑️", style=discord.ButtonStyle.secondary, row=0)
+        btn_clear.callback = self._on_clear  # type: ignore[method-assign]
+        self.add_item(btn_clear)
+
+        ch_sel = discord.ui.ChannelSelect(
+            placeholder="Add channels to list...",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.voice, discord.ChannelType.forum, discord.ChannelType.news],
+            min_values=1,
+            max_values=15,
+            row=1,
+        )
+        ch_sel.callback = self._on_pick_channels  # type: ignore[method-assign]
+        self.add_item(ch_sel)
+
+    async def _save_and_refresh(self, interaction: discord.Interaction) -> None:
+        await self.cog._save_msg_tracking_cfg(self.guild.id, self.cfg)
+        self._rebuild()
+        await interaction.response.edit_message(embed=self.cog._build_msg_tracking_embed(self.cfg), view=self)
+
+    async def _on_toggle(self, interaction: discord.Interaction) -> None:
+        self.cfg["enabled"] = not self.cfg.get("enabled", True)
+        await self._save_and_refresh(interaction)
+
+    async def _on_mode(self, interaction: discord.Interaction) -> None:
+        self.cfg["mode"] = "include" if self.cfg.get("mode", "exclude") == "exclude" else "exclude"
+        await self._save_and_refresh(interaction)
+
+    async def _on_clear(self, interaction: discord.Interaction) -> None:
+        self.cfg["channel_ids"] = []
+        await self._save_and_refresh(interaction)
+
+    async def _on_pick_channels(self, interaction: discord.Interaction) -> None:
+        picked = [int(v) for v in interaction.data.get("values", [])]  # type: ignore[union-attr]
+        existing = self.cfg.get("channel_ids", [])
+        self.cfg["channel_ids"] = list(dict.fromkeys([*existing, *picked]))
+        await self._save_and_refresh(interaction)
+
+
 class Community(commands.Cog):
     """Giveaways, server role directory, welcome greetings, and emoji/sticker tools."""
 
@@ -464,6 +549,7 @@ class Community(commands.Cog):
         self._recent_welcomes: deque[int] = deque(maxlen=6)
         self._invite_cache: dict[int, dict[str, int]] = {}
         self._vanity_cache: dict[int, tuple[str | None, int]] = {}
+        self._msg_cfg_cache: dict[int, dict] = {}
 
     async def cog_load(self) -> None:
         for record in await get_active_giveaways():
@@ -972,6 +1058,201 @@ class Community(commands.Cog):
             return
         await ctx.reply(embed=await self._build_invite_lb_embed(ctx.guild), mention_author=False)
 
+    # ── Message Tracking & Resets ─────────────────────────────────────────
+
+    async def _get_msg_tracking_cfg(self, guild_id: int) -> dict:
+        if guild_id not in self._msg_cfg_cache:
+            cfgs = await get_all_module_configs(guild_id)
+            rec = cfgs.get("message_tracking")
+            if rec:
+                cfg = rec.get("config", {})
+                self._msg_cfg_cache[guild_id] = {
+                    "enabled": bool(rec.get("enabled", True)),
+                    "mode": cfg.get("mode", "exclude"),
+                    "channel_ids": [int(x) for x in cfg.get("channel_ids", [])],
+                }
+            else:
+                self._msg_cfg_cache[guild_id] = {"enabled": True, "mode": "exclude", "channel_ids": []}
+        return self._msg_cfg_cache[guild_id]
+
+    async def _save_msg_tracking_cfg(self, guild_id: int, cfg: dict) -> None:
+        self._msg_cfg_cache[guild_id] = cfg
+        await save_module_config(
+            guild_id,
+            "message_tracking",
+            bool(cfg.get("enabled", True)),
+            {"mode": cfg.get("mode", "exclude"), "channel_ids": cfg.get("channel_ids", [])},
+        )
+
+    def _build_msg_tracking_embed(self, cfg: dict) -> discord.Embed:
+        enabled = cfg.get("enabled", True)
+        mode = cfg.get("mode", "exclude")
+        cids = cfg.get("channel_ids", [])
+        mode_text = "🚫 Exclude Selected Channels" if mode == "exclude" else "✅ Count Only Selected Channels"
+        ch_text = ", ".join(f"<#{cid}>" for cid in cids) if cids else "`None`"
+        embed = make_embed(
+            "📊  Message Tracking Settings",
+            "Configure how Evermore counts member messages in this server.",
+            discord.Color.green() if enabled else discord.Color.dark_grey(),
+        )
+        embed.add_field(name="Status", value="🟢 Enabled" if enabled else "🔴 Disabled", inline=True)
+        embed.add_field(name="Tracking Mode", value=mode_text, inline=True)
+        embed.add_field(name=f"Selected Channels ({len(cids)})", value=ch_text[:1000], inline=False)
+        embed.set_footer(text="Exclude mode tracks all channels except listed ones. Include mode tracks ONLY listed channels.")
+        return embed
+
+    async def _build_messages_embed(self, guild: discord.Guild, target: discord.Member) -> discord.Embed:
+        count, rank = await get_member_message_count(guild.id, target.id)
+        rank_text = f"`#{rank}`" if rank else "`Unranked`"
+        embed = make_embed(
+            f"💬  Messages  •  {target.display_name}",
+            pad_lines(
+                f"👤 **Member:** {target.mention}",
+                f"📨 **Total Messages:** **{count:,}**",
+                f"🏆 **Server Rank:** {rank_text}",
+            ),
+            discord.Color.blurple(),
+        )
+        embed.set_thumbnail(url=target.display_avatar.url)
+        return embed
+
+    async def _build_message_lb_embed(self, guild: discord.Guild) -> discord.Embed:
+        rows = await get_message_leaderboard(guild.id, limit=15)
+        if rows:
+            medals = ["🥇", "🥈", "🥉"]
+            lines = [
+                f"{medals[i] if i < 3 else f'`{i + 1}.`'}  <@{uid}> — **{cnt:,}** {'message' if cnt == 1 else 'messages'}"
+                for i, (uid, cnt) in enumerate(rows)
+            ]
+            desc = "\n".join(lines)
+        else:
+            desc = "*No tracked messages recorded yet.*"
+        embed = make_embed(f"🏆  Message Leaderboard  •  {guild.name}", desc, discord.Color.blurple())
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        return embed
+
+    @app_commands.command(name="messages", description="Check how many messages a member has sent.")
+    @app_commands.describe(member="Member to check (defaults to yourself)")
+    @app_commands.guild_only()
+    async def messages(self, interaction: discord.Interaction, member: discord.Member | None = None) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        target = member or interaction.user
+        await interaction.response.send_message(embed=await self._build_messages_embed(interaction.guild, target))
+
+    @commands.command(name="messages", aliases=["msgs", "msgcount", "mcount"])
+    @commands.guild_only()
+    async def prefix_messages(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        target = member or ctx.author
+        await ctx.reply(embed=await self._build_messages_embed(ctx.guild, target), mention_author=False)
+
+    @app_commands.command(name="message_leaderboard", description="View the server's most active members by message count.")
+    @app_commands.guild_only()
+    async def message_leaderboard(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.send_message(embed=await self._build_message_lb_embed(interaction.guild))
+
+    @commands.command(name="message_leaderboard", aliases=["msgboard", "mlb", "topmsgs", "msgtop"])
+    @commands.guild_only()
+    async def prefix_message_leaderboard(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        await ctx.reply(embed=await self._build_message_lb_embed(ctx.guild), mention_author=False)
+
+    @app_commands.command(name="msgtracking", description="Configure message tracking (enable/disable, exclude or include channels).")
+    @app_commands.guild_only()
+    async def msgtracking(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        if not (interaction.user.guild_permissions.administrator or interaction.user.guild_permissions.manage_guild):
+            await interaction.response.send_message("Manage Server or Administrator permission is required.", ephemeral=True)
+            return
+        cfg = await self._get_msg_tracking_cfg(interaction.guild.id)
+        view = MessageTrackingView(self, interaction.guild, interaction.user.id, cfg)
+        await interaction.response.send_message(embed=self._build_msg_tracking_embed(cfg), view=view, ephemeral=True)
+
+    @commands.command(name="msgtracking", aliases=["trackmessages", "msgconfig", "msgsettings"])
+    @commands.guild_only()
+    async def prefix_msgtracking(self, ctx: commands.Context) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        if not (ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_guild):
+            await ctx.reply("Manage Server or Administrator permission is required.", delete_after=6, mention_author=False)
+            return
+        cfg = await self._get_msg_tracking_cfg(ctx.guild.id)
+        view = MessageTrackingView(self, ctx.guild, ctx.author.id, cfg)
+        await ctx.reply(embed=self._build_msg_tracking_embed(cfg), view=view, mention_author=False)
+
+    @app_commands.command(name="reset_messages", description="Reset message count to 0 for a member or everyone.")
+    @app_commands.describe(member="Member to reset (leave empty to reset everyone)")
+    @app_commands.guild_only()
+    async def reset_messages(self, interaction: discord.Interaction, member: discord.Member | None = None) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        if not (interaction.user.guild_permissions.administrator or interaction.user.guild_permissions.manage_guild):
+            await interaction.response.send_message("Manage Server or Administrator permission is required.", ephemeral=True)
+            return
+        await reset_member_messages(interaction.guild.id, member.id if member else None)
+        msg = (
+            f"🔄 Reset message count to **0** for {member.mention}."
+            if member
+            else "🔄 Reset message counts to **0** for **everyone** in this server."
+        )
+        await interaction.response.send_message(msg)
+
+    @commands.command(name="resetmessages", aliases=["reset_messages", "resetmsgs", "clearmsgs"])
+    @commands.guild_only()
+    async def prefix_resetmessages(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        if not (ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_guild):
+            await ctx.reply("Manage Server or Administrator permission is required.", delete_after=6, mention_author=False)
+            return
+        await reset_member_messages(ctx.guild.id, member.id if member else None)
+        msg = (
+            f"🔄 Reset message count to **0** for {member.mention}."
+            if member
+            else "🔄 Reset message counts to **0** for **everyone** in this server."
+        )
+        await ctx.reply(msg, mention_author=False)
+
+    @app_commands.command(name="reset_invites", description="Reset invite tracking to 0 for a member or everyone.")
+    @app_commands.describe(member="Member whose invites to reset (leave empty to reset everyone)")
+    @app_commands.guild_only()
+    async def reset_invites(self, interaction: discord.Interaction, member: discord.Member | None = None) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        if not (interaction.user.guild_permissions.administrator or interaction.user.guild_permissions.manage_guild):
+            await interaction.response.send_message("Manage Server or Administrator permission is required.", ephemeral=True)
+            return
+        await reset_member_invites(interaction.guild.id, member.id if member else None)
+        msg = (
+            f"🔄 Reset invite count to **0** for {member.mention}."
+            if member
+            else "🔄 Reset invite tracking to **0** for **everyone** in this server."
+        )
+        await interaction.response.send_message(msg)
+
+    @commands.command(name="resetinvites", aliases=["reset_invites", "clearinvites"])
+    @commands.guild_only()
+    async def prefix_resetinvites(self, ctx: commands.Context, member: discord.Member | None = None) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        if not (ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_guild):
+            await ctx.reply("Manage Server or Administrator permission is required.", delete_after=6, mention_author=False)
+            return
+        await reset_member_invites(ctx.guild.id, member.id if member else None)
+        msg = (
+            f"🔄 Reset invite count to **0** for {member.mention}."
+            if member
+            else "🔄 Reset invite tracking to **0** for **everyone** in this server."
+        )
+        await ctx.reply(msg, mention_author=False)
+
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
         if member.bot:
@@ -1009,6 +1290,17 @@ class Community(commands.Cog):
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
             return
+
+        # 0. Track message count respecting exclude / include-only channel settings
+        msg_cfg = await self._get_msg_tracking_cfg(message.guild.id)
+        if msg_cfg.get("enabled", True):
+            ch_id = message.channel.id
+            parent_id = getattr(message.channel, "parent_id", None)
+            listed = set(msg_cfg.get("channel_ids", []))
+            in_list = (ch_id in listed) or (parent_id is not None and parent_id in listed)
+            mode = msg_cfg.get("mode", "exclude")
+            if (mode == "exclude" and not in_list) or (mode == "include" and in_list):
+                await increment_member_message(message.guild.id, message.author.id)
 
         # 1. Check if the message author just returned from AFK
         existing_afk = await get_afk(message.guild.id, message.author.id)
