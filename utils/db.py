@@ -1058,3 +1058,20 @@ async def link_giveaway_tracking(giveaway_id: int, track_start: float, track_end
             (track_start, track_end, giveaway_id),
         )
         await db.commit()
+
+
+async def get_latest_giveaway(guild_id: int) -> dict | None:
+    """Return the newest active tracked giveaway in guild_id, or the most recent giveaway."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT * FROM giveaways
+            WHERE guild_id = ?
+            ORDER BY ended ASC, (track_end > 0) DESC, message_id DESC
+            LIMIT 1
+            """,
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None

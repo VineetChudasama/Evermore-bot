@@ -26,6 +26,7 @@ from utils.db import (
     get_guild_settings,
     get_invite_leaderboard,
     get_inviter_members,
+    get_latest_giveaway,
     get_member_invite,
     get_member_message_count,
     get_message_leaderboard,
@@ -967,6 +968,91 @@ class Community(commands.Cog):
             f"📊 Linked message & invite tracking to giveaway **{record['prize']}** (`{message_id}`) {win_label}.",
             mention_author=False,
         )
+
+    async def _build_giveaway_lb_embed(
+        self,
+        guild: discord.Guild,
+        record: dict,
+        entries: list[int],
+        viewer_id: int,
+    ) -> discord.Embed:
+        stats = await get_giveaway_stats(record["message_id"])
+        entry_set = set(entries)
+        part_stats = sorted(
+            (s for s in stats if s["user_id"] in entry_set and (s["messages_count"] > 0 or s["invites_count"] > 0)),
+            key=lambda s: (s["messages_count"], s["invites_count"]),
+            reverse=True,
+        )
+        medals = ["🥇", "🥈", "🥉"]
+        if part_stats:
+            lines = [
+                f"{medals[i] if i < 3 else f'`{i + 1}.`'}  <@{s['user_id']}> — **{s['messages_count']:,}** msgs • **{s['invites_count']:,}** invites"
+                for i, s in enumerate(part_stats[:15])
+            ]
+            desc_lb = "\n".join(lines)
+        else:
+            desc_lb = "*No tracked participant messages or invites recorded yet.*"
+
+        t_start = float(record.get("track_start") or 0)
+        t_end = float(record.get("track_end") or record.get("ends_at") or 0)
+        win_str = f"<t:{int(t_start)}:t> → <t:{int(t_end)}:t>" if t_start > 0 and t_end > 0 else "Not linked"
+        status_str = "🔒 Ended" if record.get("ended") else "🟢 Active"
+
+        embed = make_embed(
+            f"🏆  Giveaway Leaderboard  •  {record['prize']}",
+            pad_lines(
+                f"🆔 **Giveaway ID:** `{record['message_id']}`   •   **Status:** {status_str}",
+                f"⏱️ **Counting Window:** {win_str}   •   🎟️ **Participants:** **{len(entries)}**",
+                "",
+                desc_lb,
+            ),
+            discord.Color.gold(),
+        )
+
+        by_user = {s["user_id"]: s for s in stats}
+        viewer_st = by_user.get(viewer_id, {"messages_count": 0, "invites_count": 0})
+        rank_idx = next((i + 1 for i, s in enumerate(part_stats) if s["user_id"] == viewer_id), None)
+        rank_txt = f"#{rank_idx}" if rank_idx else ("Entered (0)" if viewer_id in entry_set else "Not Entered")
+        embed.set_footer(
+            text=f"Your Stats ({rank_txt}): {viewer_st['messages_count']:,} msgs • {viewer_st['invites_count']:,} invites"
+        )
+        return embed
+
+    @app_commands.command(name="gwy_lb", description="Check the message & invite leaderboard for a giveaway.")
+    @app_commands.describe(message_id="Optional giveaway message ID (defaults to the current active giveaway)")
+    @app_commands.guild_only()
+    async def gwy_lb(self, interaction: discord.Interaction, message_id: str | None = None) -> None:
+        if not interaction.guild:
+            return
+        if message_id:
+            try:
+                mid = int(message_id.strip())
+            except ValueError:
+                await interaction.response.send_message("Please provide a valid numeric giveaway message ID.", ephemeral=True)
+                return
+            record = await get_giveaway(mid)
+        else:
+            record = await get_latest_giveaway(interaction.guild.id)
+
+        if not record or record.get("guild_id") != interaction.guild.id:
+            await interaction.response.send_message("No giveaway found for this server.", ephemeral=True)
+            return
+        entries = await get_giveaway_entries(record["message_id"])
+        embed = await self._build_giveaway_lb_embed(interaction.guild, record, entries, interaction.user.id)
+        await interaction.response.send_message(embed=embed)
+
+    @commands.command(name="gwylb", aliases=["gwy_lb", "gwystats", "gwymsgs", "giveawaylb"])
+    @commands.guild_only()
+    async def prefix_gwylb(self, ctx: commands.Context, message_id: int | None = None) -> None:
+        if not ctx.guild:
+            return
+        record = await get_giveaway(message_id) if message_id else await get_latest_giveaway(ctx.guild.id)
+        if not record or record.get("guild_id") != ctx.guild.id:
+            await ctx.reply("No giveaway found for this server.", delete_after=6, mention_author=False)
+            return
+        entries = await get_giveaway_entries(record["message_id"])
+        embed = await self._build_giveaway_lb_embed(ctx.guild, record, entries, ctx.author.id)
+        await ctx.reply(embed=embed, mention_author=False)
 
     @app_commands.command(name="reroll", description="Pick a new winner for an ended giveaway by message ID.")
     @app_commands.describe(message_id="The message ID of the giveaway")
