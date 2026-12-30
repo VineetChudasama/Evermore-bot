@@ -656,6 +656,8 @@ class GiveawayTrackingConfigView(discord.ui.View):
 
     def build_embed(self) -> discord.Embed:
         ch_txt = ", ".join(f"<#{cid}>" for cid in self.channel_ids) if self.channel_ids else "`None`"
+        if self.channel_mode == "include" and not self.channel_ids:
+            ch_txt = "`None` *(pick channels below — using Server Default until selected)*"
         embed = make_embed(
             f"⚙️  Giveaway Tracking Config  •  {self.record['prize']}",
             pad_lines(
@@ -1975,10 +1977,10 @@ class Community(commands.Cog):
         now_ts = time.time()
         for gwy in await get_active_tracking_giveaways(message.guild.id, now_ts, kind="messages"):
             g_mode = gwy["track_channel_mode"]
-            if g_mode == "inherit":
+            g_listed = set(gwy["track_channel_ids"])
+            if g_mode == "inherit" or (g_mode == "include" and not g_listed):
                 should_count = global_counted
             else:
-                g_listed = set(gwy["track_channel_ids"])
                 in_g = (ch_id in g_listed) or (parent_id is not None and parent_id in g_listed)
                 should_count = (g_mode == "include" and in_g) or (g_mode == "exclude" and not in_g)
             if should_count:
