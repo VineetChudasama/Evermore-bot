@@ -892,6 +892,25 @@ class Community(commands.Cog):
         except discord.HTTPException:
             pass
 
+    @staticmethod
+    def _format_counting_window(t_start: float, t_end: float) -> str:
+        if t_start <= 0 or t_end <= 0:
+            return "Not linked"
+        secs = max(0, int(t_end - t_start))
+        days, rem = divmod(secs, 86400)
+        hrs, rem = divmod(rem, 3600)
+        mins, _ = divmod(rem, 60)
+        dur_parts = []
+        if days:
+            dur_parts.append(f"{days}d")
+        if hrs:
+            dur_parts.append(f"{hrs}h")
+        if mins or not dur_parts:
+            dur_parts.append(f"{mins}m")
+        dur_str = " ".join(dur_parts)
+        rel_verb = "ended" if time.time() >= t_end else "ends"
+        return f"<t:{int(t_start)}:f> → <t:{int(t_end)}:f> (`{dur_str}` • {rel_verb} <t:{int(t_end)}:R>)"
+
     async def _build_giveaway_report_embed(
         self,
         guild: discord.Guild,
@@ -909,7 +928,7 @@ class Community(commands.Cog):
         t_end = float(record.get("track_end") or record.get("ends_at") or 0)
         track_mode = str(record.get("track_mode") or "both")
         window_str = (
-            f"<t:{int(t_start)}:t> → <t:{int(t_end)}:t>"
+            self._format_counting_window(t_start, t_end)
             if t_start > 0 and t_end > 0
             else "Giveaway duration"
         )
@@ -1318,7 +1337,7 @@ class Community(commands.Cog):
 
         t_start = float(record.get("track_start") or 0)
         t_end = float(record.get("track_end") or record.get("ends_at") or 0)
-        win_str = f"<t:{int(t_start)}:t> → <t:{int(t_end)}:t>" if t_start > 0 and t_end > 0 else "Not linked"
+        win_str = self._format_counting_window(t_start, t_end)
         status_str = "🔒 Ended" if record.get("ended") else "🟢 Active"
         mode_label = {"both": "Messages & Invites", "messages": "Messages Only", "invites": "Invites Only"}[track_mode]
 
