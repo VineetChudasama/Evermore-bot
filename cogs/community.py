@@ -30,6 +30,7 @@ from utils.db import (
     get_member_invite,
     get_member_message_count,
     get_message_leaderboard,
+    get_ongoing_giveaways,
     increment_giveaway_stat,
     increment_member_message,
     link_giveaway_tracking,
@@ -545,6 +546,42 @@ class MessageTrackingView(discord.ui.View):
         await self._save_and_refresh(interaction)
 
 
+class GiveawayLBSelectView(discord.ui.View):
+    """Dropdown to pick an ongoing giveaway and view its live message/invite leaderboard."""
+
+    def __init__(self, cog: "Community", guild: discord.Guild, giveaways: list[dict], viewer_id: int) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.guild = guild
+        self.viewer_id = viewer_id
+
+        options = []
+        for g in giveaways[:25]:
+            prize = str(g.get("prize") or "Giveaway")[:80]
+            tracked = "Tracked" if float(g.get("track_end") or 0) > 0 else "Not linked"
+            options.append(
+                discord.SelectOption(
+                    label=prize,
+                    value=str(g["message_id"]),
+                    description=f"ID: {g['message_id']} • {tracked}"[:100],
+                    emoji="🎁",
+                )
+            )
+        sel = discord.ui.Select(placeholder="Select an ongoing giveaway...", options=options)
+        sel.callback = self._on_select  # type: ignore[method-assign]
+        self.add_item(sel)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        mid = int(interaction.data["values"][0])  # type: ignore[index]
+        record = await get_giveaway(mid)
+        if not record or record.get("guild_id") != self.guild.id:
+            await interaction.response.send_message("Giveaway not found.", ephemeral=True)
+            return
+        entries = await get_giveaway_entries(mid)
+        embed = await self.cog._build_giveaway_lb_embed(self.guild, record, entries, interaction.user.id)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+
 class Community(commands.Cog):
     """Giveaways, server role directory, welcome greetings, and emoji/sticker tools."""
 
@@ -760,7 +797,8 @@ class Community(commands.Cog):
         if not top_msgs and not top_invs:
             embed.add_field(name="Activity", value="*No participant messages or invites recorded during this window.*", inline=False)
 
-        embed.set_footer(text=f"Server: {guild.name} • Evermore Giveaway Tracker")
+        status_note = "🔒 Ended" if record.get("ended") else "🟢 Tracking Still Active"
+        embed.set_footer(text=f"Server: {guild.name} • {status_note}")
         return embed
 
     @app_commands.command(name="giveaway", description="Start an interactive giveaway (e.g. 10m, 2h, 1d).")
@@ -1018,8 +1056,8 @@ class Community(commands.Cog):
         )
         return embed
 
-    @app_commands.command(name="gwy_lb", description="Check the message & invite leaderboard for a giveaway.")
-    @app_commands.describe(message_id="Optional giveaway message ID (defaults to the current active giveaway)")
+    @app_commands.command(name="gwy_lb", description="Select an ongoing giveaway to view its message & invite leaderboard.")
+    @app_commands.describe(message_id="Optional giveaway message ID (omit to pick from ongoing giveaways)")
     @app_commands.guild_only()
     async def gwy_lb(self, interaction: discord.Interaction, message_id: str | None = None) -> None:
         if not interaction.guild:
@@ -1031,28 +1069,66 @@ class Community(commands.Cog):
                 await interaction.response.send_message("Please provide a valid numeric giveaway message ID.", ephemeral=True)
                 return
             record = await get_giveaway(mid)
-        else:
-            record = await get_latest_giveaway(interaction.guild.id)
-
-        if not record or record.get("guild_id") != interaction.guild.id:
-            await interaction.response.send_message("No giveaway found for this server.", ephemeral=True)
+            if not record or record.get("guild_id") != interaction.guild.id:
+                await interaction.response.send_message("Giveaway not found for this server.", ephemeral=True)
+                return
+            entries = await get_giveaway_entries(record["message_id"])
+            embed = await self._build_giveaway_lb_embed(interaction.guild, record, entries, interaction.user.id)
+            await interaction.response.send_message(embed=embed)
             return
-        entries = await get_giveaway_entries(record["message_id"])
-        embed = await self._build_giveaway_lb_embed(interaction.guild, record, entries, interaction.user.id)
-        await interaction.response.send_message(embed=embed)
+
+        ongoing = await get_ongoing_giveaways(interaction.guild.id)
+        if not ongoing:
+            latest = await get_latest_giveaway(interaction.guild.id)
+            if not latest:
+                await interaction.response.send_message("No ongoing giveaways found in this server.", ephemeral=True)
+                return
+            entries = await get_giveaway_entries(latest["message_id"])
+            embed = await self._build_giveaway_lb_embed(interaction.guild, latest, entries, interaction.user.id)
+            await interaction.response.send_message(embed=embed)
+            return
+
+        view = GiveawayLBSelectView(self, interaction.guild, ongoing, interaction.user.id)
+        prompt_embed = make_embed(
+            "🏆  Select an Ongoing Giveaway",
+            f"Found **{len(ongoing)}** ongoing giveaway(s). Choose one from the dropdown below to view its live message & invite leaderboard.",
+            discord.Color.gold(),
+        )
+        await interaction.response.send_message(embed=prompt_embed, view=view)
 
     @commands.command(name="gwylb", aliases=["gwy_lb", "gwystats", "gwymsgs", "giveawaylb"])
     @commands.guild_only()
     async def prefix_gwylb(self, ctx: commands.Context, message_id: int | None = None) -> None:
         if not ctx.guild:
             return
-        record = await get_giveaway(message_id) if message_id else await get_latest_giveaway(ctx.guild.id)
-        if not record or record.get("guild_id") != ctx.guild.id:
-            await ctx.reply("No giveaway found for this server.", delete_after=6, mention_author=False)
+        if message_id:
+            record = await get_giveaway(message_id)
+            if not record or record.get("guild_id") != ctx.guild.id:
+                await ctx.reply("Giveaway not found for this server.", delete_after=6, mention_author=False)
+                return
+            entries = await get_giveaway_entries(record["message_id"])
+            embed = await self._build_giveaway_lb_embed(ctx.guild, record, entries, ctx.author.id)
+            await ctx.reply(embed=embed, mention_author=False)
             return
-        entries = await get_giveaway_entries(record["message_id"])
-        embed = await self._build_giveaway_lb_embed(ctx.guild, record, entries, ctx.author.id)
-        await ctx.reply(embed=embed, mention_author=False)
+
+        ongoing = await get_ongoing_giveaways(ctx.guild.id)
+        if not ongoing:
+            latest = await get_latest_giveaway(ctx.guild.id)
+            if not latest:
+                await ctx.reply("No ongoing giveaways found in this server.", delete_after=6, mention_author=False)
+                return
+            entries = await get_giveaway_entries(latest["message_id"])
+            embed = await self._build_giveaway_lb_embed(ctx.guild, latest, entries, ctx.author.id)
+            await ctx.reply(embed=embed, mention_author=False)
+            return
+
+        view = GiveawayLBSelectView(self, ctx.guild, ongoing, ctx.author.id)
+        prompt_embed = make_embed(
+            "🏆  Select an Ongoing Giveaway",
+            f"Found **{len(ongoing)}** ongoing giveaway(s). Choose one from the dropdown below to view its live message & invite leaderboard.",
+            discord.Color.gold(),
+        )
+        await ctx.reply(embed=prompt_embed, view=view, mention_author=False)
 
     @app_commands.command(name="reroll", description="Pick a new winner for an ended giveaway by message ID.")
     @app_commands.describe(message_id="The message ID of the giveaway")

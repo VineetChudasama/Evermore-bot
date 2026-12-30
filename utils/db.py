@@ -1075,3 +1075,19 @@ async def get_latest_giveaway(guild_id: int) -> dict | None:
         ) as cursor:
             row = await cursor.fetchone()
             return dict(row) if row else None
+
+
+async def get_ongoing_giveaways(guild_id: int, limit: int = 25) -> list[dict]:
+    """Return all currently ongoing (not ended) giveaways for a guild, newest first."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT * FROM giveaways
+            WHERE guild_id = ? AND ended = 0
+            ORDER BY message_id DESC
+            LIMIT ?
+            """,
+            (guild_id, limit),
+        ) as cursor:
+            return [dict(r) for r in await cursor.fetchall()]
