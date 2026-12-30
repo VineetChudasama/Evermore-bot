@@ -31,6 +31,7 @@ from utils.db import (
     get_message_leaderboard,
     increment_giveaway_stat,
     increment_member_message,
+    link_giveaway_tracking,
     mark_giveaway_ended,
     pop_afk,
     remove_giveaway_entry,
@@ -888,6 +889,84 @@ class Community(commands.Cog):
             return
         entries = await get_giveaway_entries(message_id)
         await ctx.reply(embed=await self._build_giveaway_report_embed(ctx.guild, record, entries), mention_author=False)
+
+    @app_commands.command(name="gwy_link", description="Link message & invite tracking to an already ongoing giveaway.")
+    @app_commands.describe(
+        message_id="The message ID of the ongoing giveaway",
+        track_duration="Optional custom counting window from now (e.g. 30m, 1h). Defaults to giveaway's end time.",
+    )
+    @app_commands.guild_only()
+    async def gwy_link(
+        self,
+        interaction: discord.Interaction,
+        message_id: str,
+        track_duration: str | None = None,
+    ) -> None:
+        if not interaction.guild or not await check_mod_access(interaction):
+            return
+        try:
+            mid = int(message_id.strip())
+        except ValueError:
+            await interaction.response.send_message("Please provide a valid numeric giveaway message ID.", ephemeral=True)
+            return
+        record = await get_giveaway(mid)
+        if not record or record.get("guild_id") != interaction.guild.id:
+            await interaction.response.send_message("Giveaway not found for this server.", ephemeral=True)
+            return
+        if record.get("ended"):
+            await interaction.response.send_message("That giveaway has already ended.", ephemeral=True)
+            return
+
+        now_ts = time.time()
+        if track_duration:
+            parsed = parse_duration(track_duration)
+            if not parsed:
+                await interaction.response.send_message("Invalid `track_duration`. Use `m`, `h`, or `d` (e.g. `30m`, `1h`).", ephemeral=True)
+                return
+            delta, label = parsed
+            track_end = now_ts + delta.total_seconds()
+            win_label = f"for **{label}** (<t:{int(track_end)}:R>)"
+        else:
+            track_end = float(record["ends_at"])
+            win_label = f"until giveaway ends (<t:{int(track_end)}:R>)"
+
+        await link_giveaway_tracking(mid, now_ts, track_end)
+        await interaction.response.send_message(
+            f"📊 Linked message & invite tracking to giveaway **{record['prize']}** (`{mid}`) {win_label}.",
+            ephemeral=True,
+        )
+
+    @commands.command(name="gwylink", aliases=["gwy_link", "linkgwy"])
+    @commands.guild_only()
+    async def prefix_gwylink(self, ctx: commands.Context, message_id: int, track_duration: str | None = None) -> None:
+        if not ctx.guild or not await check_prefix_mod_access(ctx):
+            return
+        record = await get_giveaway(message_id)
+        if not record or record.get("guild_id") != ctx.guild.id:
+            await ctx.reply("Giveaway not found for this server.", delete_after=6, mention_author=False)
+            return
+        if record.get("ended"):
+            await ctx.reply("That giveaway has already ended.", delete_after=6, mention_author=False)
+            return
+
+        now_ts = time.time()
+        if track_duration:
+            parsed = parse_duration(track_duration)
+            if not parsed:
+                await ctx.reply("Invalid `track_duration`. Use `m`, `h`, or `d` (e.g. `30m`, `1h`).", delete_after=6, mention_author=False)
+                return
+            delta, label = parsed
+            track_end = now_ts + delta.total_seconds()
+            win_label = f"for **{label}** (<t:{int(track_end)}:R>)"
+        else:
+            track_end = float(record["ends_at"])
+            win_label = f"until giveaway ends (<t:{int(track_end)}:R>)"
+
+        await link_giveaway_tracking(message_id, now_ts, track_end)
+        await ctx.reply(
+            f"📊 Linked message & invite tracking to giveaway **{record['prize']}** (`{message_id}`) {win_label}.",
+            mention_author=False,
+        )
 
     @app_commands.command(name="reroll", description="Pick a new winner for an ended giveaway by message ID.")
     @app_commands.describe(message_id="The message ID of the giveaway")

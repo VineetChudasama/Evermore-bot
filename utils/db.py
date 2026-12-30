@@ -1048,3 +1048,13 @@ async def get_giveaway_stats(giveaway_id: int) -> list[dict]:
             (giveaway_id,),
         ) as cursor:
             return [dict(r) for r in await cursor.fetchall()]
+
+
+async def link_giveaway_tracking(giveaway_id: int, track_start: float, track_end: float) -> None:
+    """Attach or update a counting window on an already-ongoing giveaway."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE giveaways SET track_start = ?, track_end = ? WHERE message_id = ?",
+            (track_start, track_end, giveaway_id),
+        )
+        await db.commit()

@@ -18,11 +18,15 @@ CATEGORY_META = {
     "Chat": ("<:1chat:1581658769769758730>", "Chat", "English & Hinglish conversation settings", discord.Color.green()),
     "Voice": ("🎙️", "Temp VC", "Custom VC panel & Join-to-Create", discord.Color.teal()),
     "Music": ("<a:rd_musicop_imp:1582667957975130275>", "Music", "High-quality VC music player & queue", discord.Color.purple()),
+    "AutoModPanel": ("🛡️", "AutoMod & Logging", "Modular AutoMod rules, special channels & log routing", discord.Color.blurple()),
+    "Quote": ("🖼️", "Quote Generator", "Reply 'quote' to turn messages into quote cards/GIFs", discord.Color.dark_grey()),
 }
 
 
-def _format_cmd_signature(cmd: app_commands.Command) -> str:
-    """Format a slash command with its required <arg> and optional [arg] parameters."""
+def _format_cmd_signature(cmd: app_commands.Command | app_commands.Group) -> str:
+    """Format a slash command or group with its required <arg> and optional [arg] parameters."""
+    if isinstance(cmd, app_commands.Group):
+        return f"/{cmd.name} <action>"
     params = [
         f"<{p.name}>" if p.required else f"[{p.name}]"
         for p in cmd.parameters
@@ -32,9 +36,12 @@ def _format_cmd_signature(cmd: app_commands.Command) -> str:
 
 def _build_help_embed(bot: commands.Bot, category: str | None = None) -> discord.Embed:
     """Build a clean, well-formatted command panel embed."""
-    grouped: dict[str, list[app_commands.Command]] = {name: [] for name in CATEGORY_META}
+    grouped: dict[str, list[app_commands.Command | app_commands.Group]] = {name: [] for name in CATEGORY_META}
     for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
-        cog_name = cmd.binding.__class__.__name__ if cmd.binding else "Utility"
+        if not isinstance(cmd, (app_commands.Command, app_commands.Group)):
+            continue
+        binding = getattr(cmd, "binding", None)
+        cog_name = binding.__class__.__name__ if binding else ("Voice" if cmd.name == "vc" else "Utility")
         grouped.setdefault(cog_name, []).append(cmd)
 
     if category and category in CATEGORY_META:
@@ -255,15 +262,19 @@ class Utility(commands.Cog):
 
     def _build_cmd_info_embed(self, cmd_name: str, prefix: str, requester: discord.abc.User) -> discord.Embed | None:
         clean = cmd_name.lstrip("/.!").lower().strip()
-        slash_cmd = next((c for c in self.bot.tree.get_commands() if c.name == clean), None)
+        slash_cmd = next(
+            (c for c in self.bot.tree.get_commands() if isinstance(c, (app_commands.Command, app_commands.Group)) and c.name == clean),
+            None,
+        )
         prefix_cmd = self.bot.get_command(clean)
         if not slash_cmd and not prefix_cmd:
             return None
 
         display_name = slash_cmd.name if slash_cmd else prefix_cmd.name  # type: ignore[union-attr]
+        slash_binding = getattr(slash_cmd, "binding", None) if slash_cmd else None
         cog_name = (
-            slash_cmd.binding.__class__.__name__
-            if slash_cmd and slash_cmd.binding
+            slash_binding.__class__.__name__
+            if slash_binding
             else (prefix_cmd.cog.__class__.__name__ if prefix_cmd and prefix_cmd.cog else "Utility")
         )
         emoji, cat_title, _, color = CATEGORY_META.get(cog_name, ("✨", cog_name, "", discord.Color.blurple()))
@@ -280,7 +291,7 @@ class Utility(commands.Cog):
             p_usage = f"{prefix}{prefix_cmd.name}" + (f" {params_sig}" if params_sig else "")
             embed.add_field(name="⌨️ Prefix Syntax", value=f"`{p_usage}`{alias_str}", inline=False)
 
-        if slash_cmd and slash_cmd.parameters:
+        if isinstance(slash_cmd, app_commands.Command) and slash_cmd.parameters:
             param_lines = [
                 f"<a:arrow_nc:1457455994438287505> **`{p.name}`** (*{'Required' if p.required else 'Optional'}*) — {p.description or 'No details'}"
                 for p in slash_cmd.parameters
