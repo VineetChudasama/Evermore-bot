@@ -145,13 +145,15 @@ async def init_db() -> None:
                 ends_at REAL NOT NULL,
                 ended INTEGER NOT NULL DEFAULT 0,
                 track_start REAL NOT NULL DEFAULT 0,
-                track_end REAL NOT NULL DEFAULT 0
+                track_end REAL NOT NULL DEFAULT 0,
+                track_mode TEXT NOT NULL DEFAULT 'both'
             )
             """
         )
         for col_def in (
             "track_start REAL NOT NULL DEFAULT 0",
             "track_end REAL NOT NULL DEFAULT 0",
+            "track_mode TEXT NOT NULL DEFAULT 'both'",
         ):
             try:
                 await db.execute(f"ALTER TABLE giveaways ADD COLUMN {col_def}")
@@ -375,16 +377,17 @@ async def create_giveaway(
     ends_at: float,
     track_start: float = 0.0,
     track_end: float = 0.0,
+    track_mode: str = "both",
 ) -> None:
     """Persist a newly created giveaway."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
             INSERT INTO giveaways
-                (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at, ended, track_start, track_end)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at, ended, track_start, track_end, track_mode)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
             """,
-            (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at, track_start, track_end),
+            (message_id, guild_id, channel_id, host_id, prize, winners_count, ends_at, track_start, track_end, track_mode),
         )
         await db.commit()
 
@@ -993,11 +996,16 @@ async def reset_member_invites(guild_id: int, member_id: int | None = None) -> i
 # ── Per-Giveaway Linked Tracking ───────────────────────────────────────
 
 
-async def get_active_tracking_giveaways(guild_id: int, now_ts: float) -> list[int]:
+async def get_active_tracking_giveaways(guild_id: int, now_ts: float, kind: str | None = None) -> list[int]:
     """Return message_ids of active giveaways in guild_id whose counting window covers now_ts."""
+    mode_clause = ""
+    if kind == "messages":
+        mode_clause = "AND COALESCE(track_mode, 'both') IN ('both', 'messages')"
+    elif kind == "invites":
+        mode_clause = "AND COALESCE(track_mode, 'both') IN ('both', 'invites')"
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            """
+            f"""
             SELECT message_id
             FROM giveaways
             WHERE guild_id = ?
@@ -1005,6 +1013,7 @@ async def get_active_tracking_giveaways(guild_id: int, now_ts: float) -> list[in
               AND track_end > 0
               AND track_start <= ?
               AND ? <= track_end
+              {mode_clause}
             """,
             (guild_id, now_ts, now_ts),
         ) as cursor:
@@ -1050,12 +1059,17 @@ async def get_giveaway_stats(giveaway_id: int) -> list[dict]:
             return [dict(r) for r in await cursor.fetchall()]
 
 
-async def link_giveaway_tracking(giveaway_id: int, track_start: float, track_end: float) -> None:
-    """Attach or update a counting window on an already-ongoing giveaway."""
+async def link_giveaway_tracking(
+    giveaway_id: int,
+    track_start: float,
+    track_end: float,
+    track_mode: str = "both",
+) -> None:
+    """Attach or update a counting window and mode on an already-ongoing giveaway."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "UPDATE giveaways SET track_start = ?, track_end = ? WHERE message_id = ?",
-            (track_start, track_end, giveaway_id),
+            "UPDATE giveaways SET track_start = ?, track_end = ?, track_mode = ? WHERE message_id = ?",
+            (track_start, track_end, track_mode, giveaway_id),
         )
         await db.commit()
 

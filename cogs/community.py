@@ -670,7 +670,7 @@ class Community(commands.Cog):
         now_ts = time.time()
         await save_member_invite(guild.id, member.id, inviter_id, invite_code, join_source, now_ts)
         if join_source == "invite" and inviter_id:
-            for gwy_id in await get_active_tracking_giveaways(guild.id, now_ts):
+            for gwy_id in await get_active_tracking_giveaways(guild.id, now_ts, kind="invites"):
                 await increment_giveaway_stat(gwy_id, guild.id, inviter_id, invites=1)
 
     def _schedule_giveaway(self, record: dict) -> None:
@@ -753,18 +753,24 @@ class Community(commands.Cog):
         total_invs = sum(s["invites_count"] for s in part_stats)
         t_start = float(record.get("track_start") or 0)
         t_end = float(record.get("track_end") or record.get("ends_at") or 0)
+        track_mode = str(record.get("track_mode") or "both")
         window_str = (
             f"<t:{int(t_start)}:t> → <t:{int(t_end)}:t>"
             if t_start > 0 and t_end > 0
             else "Giveaway duration"
         )
+        summary_parts = [f"🎟️ **Participants:** **{len(entries)}**"]
+        if track_mode in ("both", "messages"):
+            summary_parts.append(f"💬 **Messages:** **{total_msgs:,}**")
+        if track_mode in ("both", "invites"):
+            summary_parts.append(f"📩 **Invites:** **{total_invs:,}**")
 
         embed = make_embed(
             f"📊  Giveaway Activity Report  •  {record['prize']}",
             pad_lines(
                 f"🆔 **Giveaway ID:** `{record['message_id']}`",
                 f"⏱️ **Counting Window:** {window_str}",
-                f"🎟️ **Participants:** **{len(entries)}**   •   💬 **Messages:** **{total_msgs:,}**   •   📩 **Invites:** **{total_invs:,}**",
+                "   •   ".join(summary_parts),
             ),
             discord.Color.blurple(),
         )
@@ -773,12 +779,20 @@ class Community(commands.Cog):
             win_lines = []
             for uid in winners:
                 st = by_user.get(uid, {"messages_count": 0, "invites_count": 0})
-                win_lines.append(
-                    f"🏆 <@{uid}> — **{st['messages_count']:,}** msgs • **{st['invites_count']:,}** invites"
-                )
+                if track_mode == "messages":
+                    stat_txt = f"**{st['messages_count']:,}** msgs"
+                elif track_mode == "invites":
+                    stat_txt = f"**{st['invites_count']:,}** invites"
+                else:
+                    stat_txt = f"**{st['messages_count']:,}** msgs • **{st['invites_count']:,}** invites"
+                win_lines.append(f"🏆 <@{uid}> — {stat_txt}")
             embed.add_field(name="Winner Stats (During Giveaway)", value="\n".join(win_lines), inline=False)
 
-        top_msgs = sorted((s for s in part_stats if s["messages_count"] > 0), key=lambda s: s["messages_count"], reverse=True)[:5]
+        top_msgs = (
+            sorted((s for s in part_stats if s["messages_count"] > 0), key=lambda s: s["messages_count"], reverse=True)[:5]
+            if track_mode in ("both", "messages")
+            else []
+        )
         if top_msgs:
             embed.add_field(
                 name="💬 Top Participants (Messages)",
@@ -786,7 +800,11 @@ class Community(commands.Cog):
                 inline=True,
             )
 
-        top_invs = sorted((s for s in part_stats if s["invites_count"] > 0), key=lambda s: s["invites_count"], reverse=True)[:5]
+        top_invs = (
+            sorted((s for s in part_stats if s["invites_count"] > 0), key=lambda s: s["invites_count"], reverse=True)[:5]
+            if track_mode in ("both", "invites")
+            else []
+        )
         if top_invs:
             embed.add_field(
                 name="📩 Top Participants (Invites)",
@@ -929,16 +947,25 @@ class Community(commands.Cog):
         entries = await get_giveaway_entries(message_id)
         await ctx.reply(embed=await self._build_giveaway_report_embed(ctx.guild, record, entries), mention_author=False)
 
-    @app_commands.command(name="gwy_link", description="Link message & invite tracking to an already ongoing giveaway.")
+    @app_commands.command(name="gwy_link", description="Link message and/or invite tracking to an already ongoing giveaway.")
     @app_commands.describe(
         message_id="The message ID of the ongoing giveaway",
+        track_type="What to track for this giveaway (Messages Only, Invites Only, or Both)",
         track_duration="Optional custom counting window from now (e.g. 30m, 1h). Defaults to giveaway's end time.",
+    )
+    @app_commands.choices(
+        track_type=[
+            app_commands.Choice(name="Both (Messages & Invites)", value="both"),
+            app_commands.Choice(name="Messages Only", value="messages"),
+            app_commands.Choice(name="Invites Only", value="invites"),
+        ]
     )
     @app_commands.guild_only()
     async def gwy_link(
         self,
         interaction: discord.Interaction,
         message_id: str,
+        track_type: app_commands.Choice[str] | None = None,
         track_duration: str | None = None,
     ) -> None:
         if not interaction.guild or not await check_mod_access(interaction):
@@ -956,6 +983,9 @@ class Community(commands.Cog):
             await interaction.response.send_message("That giveaway has already ended.", ephemeral=True)
             return
 
+        mode_val = track_type.value if track_type else "both"
+        mode_label = {"both": "Messages & Invites", "messages": "Messages Only", "invites": "Invites Only"}[mode_val]
+
         now_ts = time.time()
         if track_duration:
             parsed = parse_duration(track_duration)
@@ -969,15 +999,21 @@ class Community(commands.Cog):
             track_end = float(record["ends_at"])
             win_label = f"until giveaway ends (<t:{int(track_end)}:R>)"
 
-        await link_giveaway_tracking(mid, now_ts, track_end)
+        await link_giveaway_tracking(mid, now_ts, track_end, mode_val)
         await interaction.response.send_message(
-            f"📊 Linked message & invite tracking to giveaway **{record['prize']}** (`{mid}`) {win_label}.",
+            f"📊 Linked **{mode_label}** tracking to giveaway **{record['prize']}** (`{mid}`) {win_label}.",
             ephemeral=True,
         )
 
     @commands.command(name="gwylink", aliases=["gwy_link", "linkgwy"])
     @commands.guild_only()
-    async def prefix_gwylink(self, ctx: commands.Context, message_id: int, track_duration: str | None = None) -> None:
+    async def prefix_gwylink(
+        self,
+        ctx: commands.Context,
+        message_id: int,
+        track_type: str = "both",
+        track_duration: str | None = None,
+    ) -> None:
         if not ctx.guild or not await check_prefix_mod_access(ctx):
             return
         record = await get_giveaway(message_id)
@@ -988,6 +1024,21 @@ class Community(commands.Cog):
             await ctx.reply("That giveaway has already ended.", delete_after=6, mention_author=False)
             return
 
+        t_low = track_type.strip().lower()
+        if t_low in ("msg", "msgs", "message", "messages"):
+            mode_val = "messages"
+        elif t_low in ("inv", "invs", "invite", "invites"):
+            mode_val = "invites"
+        elif t_low in ("both", "all"):
+            mode_val = "both"
+        elif parse_duration(track_type):
+            mode_val = "both"
+            track_duration = track_type
+        else:
+            await ctx.reply("Invalid `track_type`. Use `messages`, `invites`, or `both`.", delete_after=6, mention_author=False)
+            return
+
+        mode_label = {"both": "Messages & Invites", "messages": "Messages Only", "invites": "Invites Only"}[mode_val]
         now_ts = time.time()
         if track_duration:
             parsed = parse_duration(track_duration)
@@ -1001,9 +1052,9 @@ class Community(commands.Cog):
             track_end = float(record["ends_at"])
             win_label = f"until giveaway ends (<t:{int(track_end)}:R>)"
 
-        await link_giveaway_tracking(message_id, now_ts, track_end)
+        await link_giveaway_tracking(message_id, now_ts, track_end, mode_val)
         await ctx.reply(
-            f"📊 Linked message & invite tracking to giveaway **{record['prize']}** (`{message_id}`) {win_label}.",
+            f"📊 Linked **{mode_label}** tracking to giveaway **{record['prize']}** (`{message_id}`) {win_label}.",
             mention_author=False,
         )
 
@@ -1016,30 +1067,53 @@ class Community(commands.Cog):
     ) -> discord.Embed:
         stats = await get_giveaway_stats(record["message_id"])
         entry_set = set(entries)
-        part_stats = sorted(
-            (s for s in stats if s["user_id"] in entry_set and (s["messages_count"] > 0 or s["invites_count"] > 0)),
-            key=lambda s: (s["messages_count"], s["invites_count"]),
-            reverse=True,
-        )
+        track_mode = str(record.get("track_mode") or "both")
+
+        if track_mode == "messages":
+            part_stats = sorted(
+                (s for s in stats if s["user_id"] in entry_set and s["messages_count"] > 0),
+                key=lambda s: s["messages_count"],
+                reverse=True,
+            )
+        elif track_mode == "invites":
+            part_stats = sorted(
+                (s for s in stats if s["user_id"] in entry_set and s["invites_count"] > 0),
+                key=lambda s: s["invites_count"],
+                reverse=True,
+            )
+        else:
+            part_stats = sorted(
+                (s for s in stats if s["user_id"] in entry_set and (s["messages_count"] > 0 or s["invites_count"] > 0)),
+                key=lambda s: (s["messages_count"], s["invites_count"]),
+                reverse=True,
+            )
+
         medals = ["🥇", "🥈", "🥉"]
         if part_stats:
-            lines = [
-                f"{medals[i] if i < 3 else f'`{i + 1}.`'}  <@{s['user_id']}> — **{s['messages_count']:,}** msgs • **{s['invites_count']:,}** invites"
-                for i, s in enumerate(part_stats[:15])
-            ]
+            lines = []
+            for i, s in enumerate(part_stats[:15]):
+                prefix = medals[i] if i < 3 else f"`{i + 1}.`"
+                if track_mode == "messages":
+                    stat_txt = f"**{s['messages_count']:,}** msgs"
+                elif track_mode == "invites":
+                    stat_txt = f"**{s['invites_count']:,}** invites"
+                else:
+                    stat_txt = f"**{s['messages_count']:,}** msgs • **{s['invites_count']:,}** invites"
+                lines.append(f"{prefix}  <@{s['user_id']}> — {stat_txt}")
             desc_lb = "\n".join(lines)
         else:
-            desc_lb = "*No tracked participant messages or invites recorded yet.*"
+            desc_lb = "*No tracked participant activity recorded yet.*"
 
         t_start = float(record.get("track_start") or 0)
         t_end = float(record.get("track_end") or record.get("ends_at") or 0)
         win_str = f"<t:{int(t_start)}:t> → <t:{int(t_end)}:t>" if t_start > 0 and t_end > 0 else "Not linked"
         status_str = "🔒 Ended" if record.get("ended") else "🟢 Active"
+        mode_label = {"both": "Messages & Invites", "messages": "Messages Only", "invites": "Invites Only"}[track_mode]
 
         embed = make_embed(
             f"🏆  Giveaway Leaderboard  •  {record['prize']}",
             pad_lines(
-                f"🆔 **Giveaway ID:** `{record['message_id']}`   •   **Status:** {status_str}",
+                f"🆔 **Giveaway ID:** `{record['message_id']}`   •   **Tracking:** `{mode_label}`   •   **Status:** {status_str}",
                 f"⏱️ **Counting Window:** {win_str}   •   🎟️ **Participants:** **{len(entries)}**",
                 "",
                 desc_lb,
@@ -1051,9 +1125,13 @@ class Community(commands.Cog):
         viewer_st = by_user.get(viewer_id, {"messages_count": 0, "invites_count": 0})
         rank_idx = next((i + 1 for i, s in enumerate(part_stats) if s["user_id"] == viewer_id), None)
         rank_txt = f"#{rank_idx}" if rank_idx else ("Entered (0)" if viewer_id in entry_set else "Not Entered")
-        embed.set_footer(
-            text=f"Your Stats ({rank_txt}): {viewer_st['messages_count']:,} msgs • {viewer_st['invites_count']:,} invites"
-        )
+        if track_mode == "messages":
+            v_txt = f"{viewer_st['messages_count']:,} msgs"
+        elif track_mode == "invites":
+            v_txt = f"{viewer_st['invites_count']:,} invites"
+        else:
+            v_txt = f"{viewer_st['messages_count']:,} msgs • {viewer_st['invites_count']:,} invites"
+        embed.set_footer(text=f"Your Stats ({rank_txt}): {v_txt}")
         return embed
 
     @app_commands.command(name="gwy_lb", description="Select an ongoing giveaway to view its message & invite leaderboard.")
@@ -1672,7 +1750,7 @@ class Community(commands.Cog):
             if (mode == "exclude" and not in_list) or (mode == "include" and in_list):
                 await increment_member_message(message.guild.id, message.author.id)
                 now_ts = time.time()
-                for gwy_id in await get_active_tracking_giveaways(message.guild.id, now_ts):
+                for gwy_id in await get_active_tracking_giveaways(message.guild.id, now_ts, kind="messages"):
                     await increment_giveaway_stat(gwy_id, message.guild.id, message.author.id, messages=1)
 
         # 1. Check if the message author just returned from AFK
