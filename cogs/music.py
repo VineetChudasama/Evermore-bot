@@ -1130,6 +1130,31 @@ class Music(commands.Cog):
         if (before.channel and before.channel.id == ch.id) or (after.channel and after.channel.id == ch.id):
             self._check_empty_vc(member.guild.id, wl_player)
 
+    async def _require_same_vc(self, target: discord.Interaction | commands.Context) -> wavelink.Player | None:
+        is_interaction = isinstance(target, discord.Interaction)
+        guild = target.guild
+        member = target.user if is_interaction else target.author
+        if not guild or not isinstance(member, discord.Member):
+            return None
+
+        async def _send_err(msg: str) -> None:
+            if is_interaction:
+                if target.response.is_done():
+                    await target.followup.send(msg, ephemeral=True)
+                else:
+                    await target.response.send_message(msg, ephemeral=True)
+            else:
+                await target.reply(msg, delete_after=6, mention_author=False)
+
+        player = guild.voice_client
+        if not isinstance(player, wavelink.Player) or not player.connected or not player.channel:
+            await _send_err("Nothing is playing right now.")
+            return None
+        if not member.voice or member.voice.channel != player.channel:
+            await _send_err(f"🔒 Join {player.channel.mention} to control the music player.")
+            return None
+        return player
+
     # ------------------------------------------------------------------
     # Slash Commands
     # ------------------------------------------------------------------
@@ -1162,11 +1187,11 @@ class Music(commands.Cog):
     @app_commands.command(name="pause", description="Pause the currently playing track.")
     @app_commands.guild_only()
     async def pause(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
-        player = interaction.guild.voice_client
         state = self._get_state(interaction.guild.id)
-        if isinstance(player, wavelink.Player) and player.playing and not player.paused:
+        if player.playing and not player.paused:
             await player.pause(True)
             await self._update_panel(state, player)
             await interaction.response.send_message("⏸️ Playback paused.", ephemeral=True)
@@ -1176,11 +1201,11 @@ class Music(commands.Cog):
     @app_commands.command(name="resume", description="Resume paused playback.")
     @app_commands.guild_only()
     async def resume(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
-        player = interaction.guild.voice_client
         state = self._get_state(interaction.guild.id)
-        if isinstance(player, wavelink.Player) and player.paused:
+        if player.paused:
             await player.pause(False)
             await self._update_panel(state, player)
             await interaction.response.send_message("▶️ Playback resumed.", ephemeral=True)
@@ -1190,13 +1215,13 @@ class Music(commands.Cog):
     @app_commands.command(name="skip", description="Skip to the next song in the queue.")
     @app_commands.guild_only()
     async def skip(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
-        player = interaction.guild.voice_client
         state = self._get_state(interaction.guild.id)
         if state.loop_mode == "track":
             state.loop_mode = "off"
-        if isinstance(player, wavelink.Player) and (player.playing or player.paused):
+        if player.playing or player.paused:
             await player.skip(force=True)
             await interaction.response.send_message("⏭️ Skipped track.", ephemeral=True)
         else:
@@ -1205,9 +1230,9 @@ class Music(commands.Cog):
     @app_commands.command(name="skipall", description="Skip the current song and clear the entire queue.")
     @app_commands.guild_only()
     async def skipall(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
-        player = interaction.guild.voice_client
         state = self._get_state(interaction.guild.id)
         cleared = len(state.queue)
         had_current = state.current is not None
@@ -1219,10 +1244,9 @@ class Music(commands.Cog):
         state.queue.clear()
         state.current = None
         state.loop_mode = "off"
-        if isinstance(player, wavelink.Player):
-            state.suppress_next_end = True
-            await player.stop()
-            await self._update_panel(state, player)
+        state.suppress_next_end = True
+        await player.stop()
+        await self._update_panel(state, player)
         await interaction.response.send_message(
             f"⏭️ Skipped all (**{cleared}** queued track(s) cleared).",
             ephemeral=True,
@@ -1231,7 +1255,8 @@ class Music(commands.Cog):
     @app_commands.command(name="clearqueue", description="Clear all upcoming songs in the queue (keeps current song playing).")
     @app_commands.guild_only()
     async def clearqueue(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
         state = self._get_state(interaction.guild.id)
         cleared = len(state.queue)
@@ -1239,40 +1264,34 @@ class Music(commands.Cog):
             await interaction.response.send_message("The queue is already empty.", ephemeral=True)
             return
         state.queue.clear()
-        player = interaction.guild.voice_client
-        if isinstance(player, wavelink.Player):
-            await self._update_panel(state, player)
+        await self._update_panel(state, player)
         await interaction.response.send_message(f"🗑️ Cleared **{cleared}** track(s) from the queue.", ephemeral=True)
 
     @app_commands.command(name="stop", description="Stop playback and clear the music queue.")
     @app_commands.guild_only()
     async def stop(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
-        player = interaction.guild.voice_client
         state = self._get_state(interaction.guild.id)
         if state.progress_task and not state.progress_task.done():
             state.progress_task.cancel()
         state.queue.clear()
         state.current = None
         state.loop_mode = "off"
-        if isinstance(player, wavelink.Player):
-            state.suppress_next_end = True
-            await player.stop()
-            await self._update_panel(state, player)
+        state.suppress_next_end = True
+        await player.stop()
+        await self._update_panel(state, player)
         await interaction.response.send_message("⏹️ Stopped playback and cleared the queue.", ephemeral=True)
 
     @app_commands.command(name="leave", description="Disconnect the bot from voice channel.")
     @app_commands.guild_only()
     async def leave(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
-        player = interaction.guild.voice_client
-        if isinstance(player, wavelink.Player) and player.connected:
-            await self._cleanup_guild(interaction.guild.id, player)
-            await interaction.response.send_message("👋 Left the voice channel.", ephemeral=True)
-        else:
-            await interaction.response.send_message("I am not in a voice channel.", ephemeral=True)
+        await self._cleanup_guild(interaction.guild.id, player)
+        await interaction.response.send_message("👋 Left the voice channel.", ephemeral=True)
 
     @app_commands.command(name="queue", description="View upcoming songs in the music queue.")
     @app_commands.guild_only()
@@ -1324,15 +1343,12 @@ class Music(commands.Cog):
     @app_commands.command(name="replay", description="Replay the current song from the beginning.")
     @app_commands.guild_only()
     async def replay_cmd(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
-        player = interaction.guild.voice_client
         state = self._get_state(interaction.guild.id)
-        if not isinstance(player, wavelink.Player) or not player.connected or not state.current or not state.current.playable:
+        if not state.current or not state.current.playable:
             await interaction.response.send_message("Nothing is currently playing to replay.", ephemeral=True)
-            return
-        if not interaction.user.voice or interaction.user.voice.channel != player.channel:
-            await interaction.response.send_message(f"Join {player.channel.mention} to control the music player.", ephemeral=True)
             return
         state.suppress_next_end = True
         await player.play(state.current.playable, start=0, volume=int(round(state.volume * 100)))
@@ -1343,14 +1359,13 @@ class Music(commands.Cog):
     @app_commands.describe(percent="Volume percentage from 10 to 150")
     @app_commands.guild_only()
     async def volume(self, interaction: discord.Interaction, percent: app_commands.Range[int, 10, 150]) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
         state = self._get_state(interaction.guild.id)
         state.volume = percent / 100.0
-        player = interaction.guild.voice_client
-        if isinstance(player, wavelink.Player) and player.connected:
-            await player.set_volume(percent)
-            await self._update_panel(state, player)
+        await player.set_volume(percent)
+        await self._update_panel(state, player)
         await interaction.response.send_message(f"🔊 Volume set to **{percent}%**.", ephemeral=True)
 
     @app_commands.command(name="loop", description="Set loop mode: off, track, or queue.")
@@ -1361,13 +1376,12 @@ class Music(commands.Cog):
     ])
     @app_commands.guild_only()
     async def loop(self, interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
         state = self._get_state(interaction.guild.id)
         state.loop_mode = mode.value
-        player = interaction.guild.voice_client
-        if isinstance(player, wavelink.Player):
-            await self._update_panel(state, player)
+        await self._update_panel(state, player)
         await interaction.response.send_message(f"🔁 Loop mode set to **{mode.name}**.", ephemeral=True)
 
     @app_commands.command(
@@ -1377,14 +1391,13 @@ class Music(commands.Cog):
     @app_commands.describe(enabled="Optional: True to enable, False to disable (omitted toggles).")
     @app_commands.guild_only()
     async def loopqueue(self, interaction: discord.Interaction, enabled: bool | None = None) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
         state = self._get_state(interaction.guild.id)
         target_on = (state.loop_mode != "queue") if enabled is None else enabled
         state.loop_mode = "queue" if target_on else "off"
-        player = interaction.guild.voice_client
-        if isinstance(player, wavelink.Player):
-            await self._update_panel(state, player)
+        await self._update_panel(state, player)
         await interaction.response.send_message(
             "🔁 Queue loop **enabled** — finished songs will be added to the end of the queue until disabled."
             if target_on
@@ -1395,7 +1408,8 @@ class Music(commands.Cog):
     @app_commands.command(name="shuffle", description="Shuffle the music queue.")
     @app_commands.guild_only()
     async def shuffle(self, interaction: discord.Interaction) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
         state = self._get_state(interaction.guild.id)
         state.shuffle_enabled = not state.shuffle_enabled
@@ -1403,8 +1417,7 @@ class Music(commands.Cog):
             items = list(state.queue)
             random.shuffle(items)
             state.queue = deque(items)
-        if isinstance(interaction.guild.voice_client, wavelink.Player):
-            await self._update_panel(state, interaction.guild.voice_client)
+        await self._update_panel(state, player)
         await interaction.response.send_message(
             f"🔀 Shuffle **{'enabled' if state.shuffle_enabled else 'disabled'}** (`{len(state.queue)}` queued).",
             ephemeral=True,
@@ -1414,7 +1427,8 @@ class Music(commands.Cog):
     @app_commands.describe(position="Queue position (1, 2, ...)")
     @app_commands.guild_only()
     async def remove(self, interaction: discord.Interaction, position: int) -> None:
-        if not interaction.guild:
+        player = await self._require_same_vc(interaction)
+        if not player or not interaction.guild:
             return
         state = self._get_state(interaction.guild.id)
         if position < 1 or position > len(state.queue):
@@ -1423,8 +1437,7 @@ class Music(commands.Cog):
         items = list(state.queue)
         removed = items.pop(position - 1)
         state.queue = deque(items)
-        if isinstance(interaction.guild.voice_client, wavelink.Player):
-            await self._update_panel(state, interaction.guild.voice_client)
+        await self._update_panel(state, player)
         await interaction.response.send_message(f"🗑️ Removed **{removed.title}** from the queue.", ephemeral=True)
 
     # ------------------------------------------------------------------
@@ -1488,20 +1501,21 @@ class Music(commands.Cog):
     @commands.command(name="skip", aliases=["s"])
     @commands.guild_only()
     async def prefix_skip(self, ctx: commands.Context) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
-        player = ctx.guild.voice_client
         state = self._get_state(ctx.guild.id)
         if state.loop_mode == "track":
             state.loop_mode = "off"
-        if isinstance(player, wavelink.Player) and (player.playing or player.paused):
+        if player.playing or player.paused:
             await player.skip(force=True)
             await ctx.reply("⏭️ Skipped.", delete_after=5, mention_author=False)
 
     @commands.command(name="skipall", aliases=["sa", "clearall"])
     @commands.guild_only()
     async def prefix_skipall(self, ctx: commands.Context) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
         state = self._get_state(ctx.guild.id)
         cleared = len(state.queue)
@@ -1514,17 +1528,16 @@ class Music(commands.Cog):
         state.queue.clear()
         state.current = None
         state.loop_mode = "off"
-        player = ctx.guild.voice_client
-        if isinstance(player, wavelink.Player):
-            state.suppress_next_end = True
-            await player.stop()
-            await self._update_panel(state, player)
+        state.suppress_next_end = True
+        await player.stop()
+        await self._update_panel(state, player)
         await ctx.reply(f"⏭️ Skipped all (**{cleared}** queued track(s) cleared).", delete_after=6, mention_author=False)
 
     @commands.command(name="clearqueue", aliases=["cq", "clearq", "emptyqueue"])
     @commands.guild_only()
     async def prefix_clearqueue(self, ctx: commands.Context) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
         state = self._get_state(ctx.guild.id)
         cleared = len(state.queue)
@@ -1532,19 +1545,17 @@ class Music(commands.Cog):
             await ctx.reply("The queue is already empty.", delete_after=5, mention_author=False)
             return
         state.queue.clear()
-        player = ctx.guild.voice_client
-        if isinstance(player, wavelink.Player):
-            await self._update_panel(state, player)
+        await self._update_panel(state, player)
         await ctx.reply(f"🗑️ Cleared **{cleared}** track(s) from the queue.", delete_after=6, mention_author=False)
 
     @commands.command(name="pause")
     @commands.guild_only()
     async def prefix_pause(self, ctx: commands.Context) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
-        player = ctx.guild.voice_client
         state = self._get_state(ctx.guild.id)
-        if isinstance(player, wavelink.Player) and player.playing and not player.paused:
+        if player.playing and not player.paused:
             await player.pause(True)
             await self._update_panel(state, player)
             await ctx.reply("⏸️ Paused.", delete_after=5, mention_author=False)
@@ -1552,11 +1563,11 @@ class Music(commands.Cog):
     @commands.command(name="resume")
     @commands.guild_only()
     async def prefix_resume(self, ctx: commands.Context) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
-        player = ctx.guild.voice_client
         state = self._get_state(ctx.guild.id)
-        if isinstance(player, wavelink.Player) and player.paused:
+        if player.paused:
             await player.pause(False)
             await self._update_panel(state, player)
             await ctx.reply("▶️ Resumed.", delete_after=5, mention_author=False)
@@ -1564,7 +1575,8 @@ class Music(commands.Cog):
     @commands.command(name="stop")
     @commands.guild_only()
     async def prefix_stop(self, ctx: commands.Context) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
         state = self._get_state(ctx.guild.id)
         if state.progress_task and not state.progress_task.done():
@@ -1572,22 +1584,19 @@ class Music(commands.Cog):
         state.queue.clear()
         state.current = None
         state.loop_mode = "off"
-        player = ctx.guild.voice_client
-        if isinstance(player, wavelink.Player):
-            state.suppress_next_end = True
-            await player.stop()
-            await self._update_panel(state, player)
+        state.suppress_next_end = True
+        await player.stop()
+        await self._update_panel(state, player)
         await ctx.reply("⏹️ Stopped and cleared queue.", delete_after=5, mention_author=False)
 
     @commands.command(name="leave", aliases=["dc", "disconnect"])
     @commands.guild_only()
     async def prefix_leave(self, ctx: commands.Context) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
-        player = ctx.guild.voice_client
-        if isinstance(player, wavelink.Player) and player.connected:
-            await self._cleanup_guild(ctx.guild.id, player)
-            await ctx.reply("👋 Disconnected.", delete_after=5, mention_author=False)
+        await self._cleanup_guild(ctx.guild.id, player)
+        await ctx.reply("👋 Disconnected.", delete_after=5, mention_author=False)
 
     @commands.command(name="queue", aliases=["mq", "mqueue"])
     @commands.guild_only()
@@ -1636,15 +1645,12 @@ class Music(commands.Cog):
     @commands.command(name="replay", aliases=["restart"])
     @commands.guild_only()
     async def prefix_replay(self, ctx: commands.Context) -> None:
-        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
-        player = ctx.guild.voice_client
         state = self._get_state(ctx.guild.id)
-        if not isinstance(player, wavelink.Player) or not player.connected or not state.current or not state.current.playable:
+        if not state.current or not state.current.playable:
             await ctx.reply("Nothing is currently playing to replay.", delete_after=6, mention_author=False)
-            return
-        if not ctx.author.voice or ctx.author.voice.channel != player.channel:
-            await ctx.reply(f"Join {player.channel.mention} to control the music player.", delete_after=6, mention_author=False)
             return
         state.suppress_next_end = True
         await player.play(state.current.playable, start=0, volume=int(round(state.volume * 100)))
@@ -1654,20 +1660,20 @@ class Music(commands.Cog):
     @commands.command(name="volume", aliases=["vol"])
     @commands.guild_only()
     async def prefix_volume(self, ctx: commands.Context, percent: commands.Range[int, 10, 150]) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
         state = self._get_state(ctx.guild.id)
         state.volume = percent / 100.0
-        player = ctx.guild.voice_client
-        if isinstance(player, wavelink.Player) and player.connected:
-            await player.set_volume(percent)
-            await self._update_panel(state, player)
+        await player.set_volume(percent)
+        await self._update_panel(state, player)
         await ctx.reply(f"🔊 Volume set to **{percent}%**.", delete_after=5, mention_author=False)
 
     @commands.command(name="loop", aliases=["repeat"])
     @commands.guild_only()
     async def prefix_loop(self, ctx: commands.Context, mode: str | None = None) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
         state = self._get_state(ctx.guild.id)
         if mode is None:
@@ -1684,9 +1690,7 @@ class Music(commands.Cog):
             else:
                 await ctx.reply("Usage: `.loop [off|track|queue]`", delete_after=6, mention_author=False)
                 return
-        player = ctx.guild.voice_client
-        if isinstance(player, wavelink.Player):
-            await self._update_panel(state, player)
+        await self._update_panel(state, player)
         labels = {"off": "Off", "track": "Track", "queue": "Queue"}
         await ctx.reply(f"🔁 Loop mode set to **{labels[state.loop_mode]}**.", delete_after=6, mention_author=False)
 
@@ -1696,7 +1700,8 @@ class Music(commands.Cog):
     )
     @commands.guild_only()
     async def prefix_loopqueue(self, ctx: commands.Context, mode: str | None = None) -> None:
-        if not ctx.guild:
+        player = await self._require_same_vc(ctx)
+        if not player or not ctx.guild:
             return
         state = self._get_state(ctx.guild.id)
         if mode is None:
@@ -1711,9 +1716,7 @@ class Music(commands.Cog):
                 await ctx.reply("Usage: `.loopqueue [on|off]`", delete_after=6, mention_author=False)
                 return
         state.loop_mode = "queue" if target_on else "off"
-        player = ctx.guild.voice_client
-        if isinstance(player, wavelink.Player):
-            await self._update_panel(state, player)
+        await self._update_panel(state, player)
         await ctx.reply(
             "🔁 Queue loop **enabled** — finished songs will be added to the end of the queue until disabled."
             if target_on
