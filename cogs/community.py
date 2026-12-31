@@ -762,6 +762,18 @@ class AutoReactorEmojisModal(discord.ui.Modal, title="Set Auto-Reaction Emojis")
         if not emojis:
             await interaction.response.send_message("Please enter at least one emoji.", ephemeral=True)
             return
+        inaccessible: list[str] = []
+        for em in emojis:
+            m = CUSTOM_EMOJI_RE.fullmatch(em)
+            if m and self.ar_view.cog.bot.get_emoji(int(m.group(3))) is None:
+                inaccessible.append(em)
+        if inaccessible:
+            await interaction.response.send_message(
+                f"❌ I don't have access to: {' '.join(inaccessible)}\n"
+                "Discord only lets bots react with standard Unicode emojis or custom emojis from servers the bot is in.",
+                ephemeral=True,
+            )
+            return
         if self.target_kind == "mention":
             await set_autoreactor_mention(self.ar_view.guild.id, self.target_id, emojis)
             await self.ar_view.cog.reload_autoreact_mention_cache(self.ar_view.guild.id)
@@ -2297,16 +2309,17 @@ class Community(commands.Cog):
         # AutoReactor: react to messages in configured channels (All Channels = 0) and configured user tags
         ar_routes = await self._get_autoreactors(message.guild.id)
         react_emojis: list[str] = [*ar_routes.get(0, []), *ar_routes.get(message.channel.id, [])]
-        if message.mentions:
+        mentioned_ids = {u.id for u in message.mentions} | set(message.raw_mentions)
+        if mentioned_ids:
             mention_routes = await self._get_autoreactor_mentions(message.guild.id)
-            for mentioned_user in message.mentions:
-                if mentioned_user.id in mention_routes:
-                    react_emojis.extend(mention_routes[mentioned_user.id])
+            for uid in mentioned_ids:
+                if uid in mention_routes:
+                    react_emojis.extend(mention_routes[uid])
         for em in dict.fromkeys(react_emojis):
             try:
                 await message.add_reaction(em)
-            except (discord.Forbidden, discord.HTTPException):
-                pass
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                print(f"[AutoReactor] Failed to react with {em!r} in #{message.channel.id}: {exc}")
 
         # 0. Track message count respecting server-wide and per-giveaway channel settings
         msg_cfg = await self._get_msg_tracking_cfg(message.guild.id)
