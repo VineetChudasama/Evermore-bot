@@ -2306,13 +2306,15 @@ class Community(commands.Cog):
         if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
             return
 
-        # AutoReactor: react to messages in configured channels (All Channels = 0) and configured user tags
+        # AutoReactor: react to messages in configured channels (All Channels = 0) and explicit @user tags (not reply-pings)
         ar_routes = await self._get_autoreactors(message.guild.id)
         react_emojis: list[str] = [*ar_routes.get(0, []), *ar_routes.get(message.channel.id, [])]
         mentioned_ids = {u.id for u in message.mentions} | set(message.raw_mentions)
-        if mentioned_ids:
+        explicit_mentions = {int(uid) for uid in re.findall(r"<@!?(\d+)>", message.content or "")}
+        tagged_ids = mentioned_ids & explicit_mentions
+        if tagged_ids:
             mention_routes = await self._get_autoreactor_mentions(message.guild.id)
-            for uid in mentioned_ids:
+            for uid in tagged_ids:
                 if uid in mention_routes:
                     react_emojis.extend(mention_routes[uid])
         for em in dict.fromkeys(react_emojis):
