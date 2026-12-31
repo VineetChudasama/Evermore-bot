@@ -13,6 +13,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from PIL import Image, ImageDraw, ImageFont
 from utils.db import (
+    get_all_module_configs,
     get_server_stats_summary,
     get_stats_top,
     get_temp_vc,
@@ -520,16 +521,16 @@ def render_stats_top_card(
         draw.rounded_rectangle((x, y, x + w, y + h), radius=16, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
         draw.rounded_rectangle((x + 16, y, x + w - 16, y + 4), radius=2, fill=accent + (255,))
         draw.text((x + 18, y + 14), title, font=f_sec, fill=TEXT_PRIMARY)
-        rank_colors = [(245, 158, 11), (180, 190, 210), (205, 127, 50)]
+        rank_colors = [(250, 204, 21), (203, 213, 225), (217, 119, 6)]
         for i in range(3):
             ry = y + 52 + i * 50
             draw.rounded_rectangle((x + 16, ry, x + w - 16, ry + 42), radius=10, fill=CARD_INNER + (255,))
-            # Rank badge
+            # Sleek dark rank pill with metallic border & crisp #1/#2/#3 text
             r_col = rank_colors[i]
-            draw.rounded_rectangle((x + 24, ry + 8, x + 52, ry + 34), radius=7, fill=r_col + (45,), outline=r_col + (180,), width=1)
-            r_txt = str(i + 1)
+            draw.rounded_rectangle((x + 24, ry + 8, x + 58, ry + 34), radius=8, fill=(20, 17, 36, 255), outline=r_col + (255,), width=2)
+            r_txt = f"#{i + 1}"
             rw = draw.textlength(r_txt, font=f_val)
-            draw.text((x + 38 - rw / 2, ry + 11), r_txt, font=f_val, fill=r_col)
+            draw.text((x + 41 - rw / 2, ry + 11), r_txt, font=f_val, fill=r_col)
 
             if i < len(items):
                 name_str, val_str = items[i]
@@ -539,7 +540,7 @@ def render_stats_top_card(
             pill_w = max(56, int(vw + 20))
             draw.rounded_rectangle((x + w - 24 - pill_w, ry + 7, x + w - 24, ry + 35), radius=8, fill=(20, 17, 36, 255))
             draw.text((x + w - 24 - pill_w + (pill_w - vw) / 2, ry + 11), val_str, font=f_val, fill=accent)
-            draw.text((x + 64, ry + 11), _truncate_text(draw, name_str, f_row, w - pill_w - 100), font=f_row, fill=TEXT_PRIMARY)
+            draw.text((x + 68, ry + 11), _truncate_text(draw, name_str, f_row, w - pill_w - 104), font=f_row, fill=TEXT_PRIMARY)
 
     col_w, pan_h = 450, 212
     _draw_top_panel(30, 112, col_w, pan_h, "Top Members  •  Messages", ACCENT_VIOLET, msg_users)
@@ -638,6 +639,19 @@ class Stats(commands.Cog):
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or not message.guild:
             return
+        cfgs = await get_all_module_configs(message.guild.id)
+        rec = cfgs.get("message_tracking")
+        if rec:
+            if not rec.get("enabled", True):
+                return
+            cfg = rec.get("config", {})
+            cids = {int(x) for x in cfg.get("channel_ids", [])}
+            mode = cfg.get("mode", "exclude")
+            ch_id = message.channel.id
+            parent_id = getattr(message.channel, "parent_id", None)
+            in_list = (ch_id in cids) or (parent_id is not None and parent_id in cids)
+            if (mode == "exclude" and in_list) or (mode == "include" and not in_list):
+                return
         day_str = datetime.now(timezone.utc).date().isoformat()
         await record_daily_message(message.guild.id, message.author.id, message.channel.id, day_str)
 
