@@ -285,6 +285,16 @@ async def init_db() -> None:
         )
         await db.execute(
             """
+            CREATE TABLE IF NOT EXISTS autoreactor_mentions (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                emojis_json TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (guild_id, user_id)
+            )
+            """
+        )
+        await db.execute(
+            """
             CREATE TABLE IF NOT EXISTS stats_messages_hourly (
                 guild_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
@@ -1637,5 +1647,49 @@ async def set_autoreactor(guild_id: int, channel_id: int, emojis: list[str]) -> 
                 ON CONFLICT(guild_id, channel_id) DO UPDATE SET emojis_json = excluded.emojis_json
                 """,
                 (guild_id, channel_id, json.dumps(clean, separators=(",", ":"))),
+            )
+        await db.commit()
+
+
+async def get_autoreactor_mentions(guild_id: int) -> dict[int, list[str]]:
+    """Return {user_id: [emoji_str, ...]} for tag/mention auto-reactions in a guild."""
+    import json
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT user_id, emojis_json FROM autoreactor_mentions WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+    out: dict[int, list[str]] = {}
+    for uid, raw in rows:
+        try:
+            ems = [str(x) for x in json.loads(raw or "[]") if str(x).strip()]
+        except Exception:
+            ems = []
+        if ems:
+            out[int(uid)] = ems
+    return out
+
+
+async def set_autoreactor_mention(guild_id: int, user_id: int, emojis: list[str]) -> None:
+    """Set or clear auto-reaction emojis when a user is tagged/mentioned."""
+    import json
+
+    clean = [e.strip() for e in emojis if e.strip()]
+    async with aiosqlite.connect(DB_PATH) as db:
+        if not clean:
+            await db.execute(
+                "DELETE FROM autoreactor_mentions WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+        else:
+            await db.execute(
+                """
+                INSERT INTO autoreactor_mentions (guild_id, user_id, emojis_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET emojis_json = excluded.emojis_json
+                """,
+                (guild_id, user_id, json.dumps(clean, separators=(",", ":"))),
             )
         await db.commit()

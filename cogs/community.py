@@ -20,6 +20,7 @@ from utils.db import (
     get_active_tracking_giveaways,
     get_afk,
     get_all_module_configs,
+    get_autoreactor_mentions,
     get_autoreactors,
     get_giveaway,
     get_giveaway_entries,
@@ -44,6 +45,7 @@ from utils.db import (
     save_module_config,
     set_afk,
     set_autoreactor,
+    set_autoreactor_mention,
     set_giveaway_channel_config,
     set_giveaway_track_mode,
     update_guild_setting,
@@ -746,10 +748,11 @@ class AutoReactorEmojisModal(discord.ui.Modal, title="Set Auto-Reaction Emojis")
         max_length=300,
     )
 
-    def __init__(self, view: "AutoReactorView", channel_id: int, current_emojis: list[str]) -> None:
+    def __init__(self, view: "AutoReactorView", target_kind: str, target_id: int, current_emojis: list[str]) -> None:
         super().__init__()
         self.ar_view = view
-        self.channel_id = channel_id
+        self.target_kind = target_kind
+        self.target_id = target_id
         if current_emojis:
             self.emojis_input.default = " ".join(current_emojis)[:300]
 
@@ -759,21 +762,27 @@ class AutoReactorEmojisModal(discord.ui.Modal, title="Set Auto-Reaction Emojis")
         if not emojis:
             await interaction.response.send_message("Please enter at least one emoji.", ephemeral=True)
             return
-        await set_autoreactor(self.ar_view.guild.id, self.channel_id, emojis)
-        await self.ar_view.cog.reload_autoreact_cache(self.ar_view.guild.id)
+        if self.target_kind == "mention":
+            await set_autoreactor_mention(self.ar_view.guild.id, self.target_id, emojis)
+            await self.ar_view.cog.reload_autoreact_mention_cache(self.ar_view.guild.id)
+        else:
+            await set_autoreactor(self.ar_view.guild.id, self.target_id, emojis)
+            await self.ar_view.cog.reload_autoreact_cache(self.ar_view.guild.id)
         await self.ar_view.refresh(interaction)
 
 
 class AutoReactorView(discord.ui.View):
-    """Interactive setup panel for channel auto-reactions."""
+    """Interactive setup panel for channel and tag/mention auto-reactions."""
 
     def __init__(self, cog: "Community", guild: discord.Guild, author_id: int, selected_channel_id: int | None = None) -> None:
         super().__init__(timeout=180)
         self.cog = cog
         self.guild = guild
         self.author_id = author_id
-        self.selected_channel_id = selected_channel_id
+        self.target_kind: str = "channel"
+        self.target_id: int | None = selected_channel_id
         self._routes: dict[int, list[str]] = {}
+        self._mention_routes: dict[int, list[str]] = {}
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
@@ -783,8 +792,14 @@ class AutoReactorView(discord.ui.View):
 
     async def load(self) -> None:
         self._routes = await self.cog._get_autoreactors(self.guild.id)
-        if self.selected_channel_id is None and self._routes:
-            self.selected_channel_id = next(iter(self._routes))
+        self._mention_routes = await self.cog._get_autoreactor_mentions(self.guild.id)
+        if self.target_id is None:
+            if self._routes:
+                self.target_kind = "channel"
+                self.target_id = next(iter(self._routes))
+            elif self._mention_routes:
+                self.target_kind = "mention"
+                self.target_id = next(iter(self._mention_routes))
         self._rebuild()
 
     def _rebuild(self) -> None:
@@ -799,57 +814,97 @@ class AutoReactorView(discord.ui.View):
         ch_sel.callback = self._on_pick_channel  # type: ignore[method-assign]
         self.add_item(ch_sel)
 
+        usr_sel = discord.ui.UserSelect(
+            placeholder="Or select a member to react when they are tagged...",
+            min_values=1,
+            max_values=1,
+            row=1,
+        )
+        usr_sel.callback = self._on_pick_user  # type: ignore[method-assign]
+        self.add_item(usr_sel)
+
         btn_all = discord.ui.Button(
             label="All Channels",
             emoji="🌐",
             style=discord.ButtonStyle.secondary,
-            row=1,
+            row=2,
         )
         btn_all.callback = self._on_pick_all_channels  # type: ignore[method-assign]
         self.add_item(btn_all)
+
+        btn_me = discord.ui.Button(
+            label="My Tag",
+            emoji="🏷️",
+            style=discord.ButtonStyle.secondary,
+            row=2,
+        )
+        btn_me.callback = self._on_pick_my_tag  # type: ignore[method-assign]
+        self.add_item(btn_me)
 
         btn_set = discord.ui.Button(
             label="Set / Edit Emojis",
             emoji="✨",
             style=discord.ButtonStyle.primary,
-            disabled=(self.selected_channel_id is None),
-            row=1,
+            disabled=(self.target_id is None),
+            row=2,
         )
         btn_set.callback = self._on_set_emojis  # type: ignore[method-assign]
         self.add_item(btn_set)
 
+        has_rule = (
+            self.target_id is not None
+            and (
+                (self.target_kind == "mention" and self.target_id in self._mention_routes)
+                or (self.target_kind == "channel" and self.target_id in self._routes)
+            )
+        )
         btn_del = discord.ui.Button(
-            label="Remove Channel",
+            label="Remove",
             emoji="🗑️",
             style=discord.ButtonStyle.danger,
-            disabled=(self.selected_channel_id is None or self.selected_channel_id not in self._routes),
-            row=1,
+            disabled=not has_rule,
+            row=2,
         )
         btn_del.callback = self._on_remove  # type: ignore[method-assign]
         self.add_item(btn_del)
 
     def build_embed(self) -> discord.Embed:
+        sections: list[str] = []
         if self._routes:
-            lines = []
+            ch_lines = []
             for cid, ems in self._routes.items():
-                marker = "👉 " if cid == self.selected_channel_id else "• "
+                marker = "👉 " if (self.target_kind == "channel" and cid == self.target_id) else "• "
                 ch_lbl = "🌐 **All Channels**" if cid == 0 else f"<#{cid}>"
-                lines.append(f"{marker}{ch_lbl} → {' '.join(ems)}")
-            desc = "\n".join(lines[:20])
-        else:
-            desc = "*No auto-reactor channels configured yet. Select a channel (or click **All Channels**) and click **Set / Edit Emojis**.*"
-        if self.selected_channel_id == 0:
+                ch_lines.append(f"{marker}{ch_lbl} → {' '.join(ems)}")
+            sections.append("**Channels**\n" + "\n".join(ch_lines[:15]))
+        if self._mention_routes:
+            tag_lines = []
+            for uid, ems in self._mention_routes.items():
+                marker = "👉 " if (self.target_kind == "mention" and uid == self.target_id) else "• "
+                tag_lines.append(f"{marker}<@{uid}> (when tagged) → {' '.join(ems)}")
+            sections.append("**Tag / Mention Triggers**\n" + "\n".join(tag_lines[:15]))
+
+        desc = (
+            "\n\n".join(sections)
+            if sections
+            else "*No auto-reactor rules configured yet. Select a channel, click **All Channels**, or pick a member / **My Tag** and click **Set / Edit Emojis**.*"
+        )
+
+        if self.target_kind == "mention" and self.target_id is not None:
+            sel_txt = f"🏷️ <@{self.target_id}> *(when tagged)*"
+        elif self.target_id == 0:
             sel_txt = "🌐 **All Channels**"
-        elif self.selected_channel_id:
-            sel_txt = f"<#{self.selected_channel_id}>"
+        elif self.target_id:
+            sel_txt = f"<#{self.target_id}>"
         else:
             sel_txt = "`None`"
+
         embed = make_embed(
             "⚡  AutoReactor Setup",
-            f"Automatically react to every new message in selected channels.\n\n**Selected Channel:** {sel_txt}\n\n{desc}",
+            f"Automatically react to messages in selected channels or when a member is tagged.\n\n**Selected Target:** {sel_txt}\n\n{desc}",
             discord.Color.purple(),
         )
-        embed.set_footer(text="Supports standard Unicode emojis and custom server emojis (up to 10 per channel).")
+        embed.set_footer(text="Supports standard Unicode emojis and custom server emojis (up to 10 per rule).")
         return embed
 
     async def refresh(self, interaction: discord.Interaction) -> None:
@@ -860,24 +915,41 @@ class AutoReactorView(discord.ui.View):
             await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
     async def _on_pick_channel(self, interaction: discord.Interaction) -> None:
-        self.selected_channel_id = int(interaction.data["values"][0])  # type: ignore[index]
+        self.target_kind = "channel"
+        self.target_id = int(interaction.data["values"][0])  # type: ignore[index]
+        await self.refresh(interaction)
+
+    async def _on_pick_user(self, interaction: discord.Interaction) -> None:
+        self.target_kind = "mention"
+        self.target_id = int(interaction.data["values"][0])  # type: ignore[index]
         await self.refresh(interaction)
 
     async def _on_pick_all_channels(self, interaction: discord.Interaction) -> None:
-        self.selected_channel_id = 0
+        self.target_kind = "channel"
+        self.target_id = 0
+        await self.refresh(interaction)
+
+    async def _on_pick_my_tag(self, interaction: discord.Interaction) -> None:
+        self.target_kind = "mention"
+        self.target_id = interaction.user.id
         await self.refresh(interaction)
 
     async def _on_set_emojis(self, interaction: discord.Interaction) -> None:
-        if self.selected_channel_id is None:
+        if self.target_id is None:
             return
-        cur = self._routes.get(self.selected_channel_id, [])
-        await interaction.response.send_modal(AutoReactorEmojisModal(self, self.selected_channel_id, cur))
+        pool = self._mention_routes if self.target_kind == "mention" else self._routes
+        cur = pool.get(self.target_id, [])
+        await interaction.response.send_modal(AutoReactorEmojisModal(self, self.target_kind, self.target_id, cur))
 
     async def _on_remove(self, interaction: discord.Interaction) -> None:
-        if self.selected_channel_id is None:
+        if self.target_id is None:
             return
-        await set_autoreactor(self.guild.id, self.selected_channel_id, [])
-        await self.cog.reload_autoreact_cache(self.guild.id)
+        if self.target_kind == "mention":
+            await set_autoreactor_mention(self.guild.id, self.target_id, [])
+            await self.cog.reload_autoreact_mention_cache(self.guild.id)
+        else:
+            await set_autoreactor(self.guild.id, self.target_id, [])
+            await self.cog.reload_autoreact_cache(self.guild.id)
         await self.refresh(interaction)
 
 
@@ -892,6 +964,7 @@ class Community(commands.Cog):
         self._vanity_cache: dict[int, tuple[str | None, int]] = {}
         self._msg_cfg_cache: dict[int, dict] = {}
         self._autoreact_cache: dict[int, dict[int, list[str]]] = {}
+        self._autoreact_mention_cache: dict[int, dict[int, list[str]]] = {}
 
     async def cog_load(self) -> None:
         for record in await get_active_giveaways():
@@ -2024,6 +2097,14 @@ class Community(commands.Cog):
     async def reload_autoreact_cache(self, guild_id: int) -> None:
         self._autoreact_cache[guild_id] = await get_autoreactors(guild_id)
 
+    async def _get_autoreactor_mentions(self, guild_id: int) -> dict[int, list[str]]:
+        if guild_id not in self._autoreact_mention_cache:
+            self._autoreact_mention_cache[guild_id] = await get_autoreactor_mentions(guild_id)
+        return self._autoreact_mention_cache[guild_id]
+
+    async def reload_autoreact_mention_cache(self, guild_id: int) -> None:
+        self._autoreact_mention_cache[guild_id] = await get_autoreactor_mentions(guild_id)
+
     @app_commands.command(name="autoreactor", description="Setup or manage automatic emoji reactions for channels.")
     @app_commands.describe(
         channel="Optional channel to configure directly",
@@ -2213,10 +2294,15 @@ class Community(commands.Cog):
         if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
             return
 
-        # AutoReactor: react to messages in configured channels (and server-wide All Channels = 0)
+        # AutoReactor: react to messages in configured channels (All Channels = 0) and configured user tags
         ar_routes = await self._get_autoreactors(message.guild.id)
-        react_emojis = list(dict.fromkeys([*ar_routes.get(0, []), *ar_routes.get(message.channel.id, [])]))
-        for em in react_emojis:
+        react_emojis: list[str] = [*ar_routes.get(0, []), *ar_routes.get(message.channel.id, [])]
+        if message.mentions:
+            mention_routes = await self._get_autoreactor_mentions(message.guild.id)
+            for mentioned_user in message.mentions:
+                if mentioned_user.id in mention_routes:
+                    react_emojis.extend(mention_routes[mentioned_user.id])
+        for em in dict.fromkeys(react_emojis):
             try:
                 await message.add_reaction(em)
             except (discord.Forbidden, discord.HTTPException):
