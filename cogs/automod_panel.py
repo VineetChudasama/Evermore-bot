@@ -1015,10 +1015,20 @@ class AutoModPanel(commands.Cog):
                     await self._execute_action(message, "caps", f"{pct}% uppercase letters", cfg)
                     return
 
-        # 11. Words
+        # 11. Words (exact whole-word matching so "rand" does not trigger on "brand")
         if (cfg := _cfg_for("words")) and cfg.get("words"):
             low = content.lower()
-            hit = next((w for w in cfg["words"] if w and w in low), None)
+            hit = None
+            for w in cfg["words"]:
+                if not w:
+                    continue
+                if "*" in w:
+                    pat = r"(?<!\w)" + re.escape(w).replace(r"\*", r"\w*") + r"(?!\w)"
+                else:
+                    pat = r"(?<!\w)" + re.escape(w) + r"(?!\w)"
+                if re.search(pat, low):
+                    hit = w
+                    break
             if hit:
                 await self._execute_action(message, "words", f"Blocked word matched: `{hit}`", cfg)
                 return
