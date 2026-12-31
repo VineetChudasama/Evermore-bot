@@ -20,6 +20,7 @@ CATEGORY_META = {
     "Music": ("<a:rd_musicop_imp:1582667957975130275>", "Music", "High-quality VC music player & queue", discord.Color.purple()),
     "AutoModPanel": ("🛡️", "AutoMod & Logging", "Modular AutoMod rules, special channels & log routing", discord.Color.blurple()),
     "Quote": ("🖼️", "Quote Generator", "Reply 'quote' to turn messages into quote cards/GIFs", discord.Color.dark_grey()),
+    "Stats": ("📊", "Stats & Analytics", "30-day message & voice activity cards and leaderboards", discord.Color.purple()),
 }
 
 

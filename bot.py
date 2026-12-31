@@ -52,6 +52,7 @@ COGS = [
     "cogs.music",
     "cogs.quote",
     "cogs.automod_panel",
+    "cogs.stats",
 ]
 
 

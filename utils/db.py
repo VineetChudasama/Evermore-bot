@@ -247,6 +247,32 @@ async def init_db() -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stats_messages_daily (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                day_str TEXT NOT NULL,
+                msg_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id, channel_id, day_str)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stats_voice_daily (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                channel_key TEXT NOT NULL,
+                channel_name TEXT NOT NULL,
+                is_temp_vc INTEGER NOT NULL DEFAULT 0,
+                day_str TEXT NOT NULL,
+                seconds REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id, channel_key, day_str)
+            )
+            """
+        )
         await db.commit()
 
 
@@ -1155,3 +1181,173 @@ async def get_ongoing_giveaways(guild_id: int, limit: int = 25) -> list[dict]:
             (guild_id, limit),
         ) as cursor:
             return [dict(r) for r in await cursor.fetchall()]
+
+
+# ── Detailed 30-Day Activity & Voice Stats ─────────────────────────────
+
+
+async def record_daily_message(guild_id: int, user_id: int, channel_id: int, day_str: str) -> None:
+    """Increment daily per-channel message count for /stats."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO stats_messages_daily (guild_id, user_id, channel_id, day_str, msg_count)
+            VALUES (?, ?, ?, ?, 1)
+            ON CONFLICT(guild_id, user_id, channel_id, day_str) DO UPDATE SET
+                msg_count = stats_messages_daily.msg_count + 1
+            """,
+            (guild_id, user_id, channel_id, day_str),
+        )
+        await db.commit()
+
+
+async def record_daily_voice(
+    guild_id: int,
+    user_id: int,
+    channel_key: str,
+    channel_name: str,
+    is_temp_vc: bool,
+    day_str: str,
+    seconds: float,
+) -> None:
+    """Add voice seconds to daily per-channel (or unified temp_vc) stats."""
+    if seconds <= 0:
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO stats_voice_daily (guild_id, user_id, channel_key, channel_name, is_temp_vc, day_str, seconds)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id, channel_key, day_str) DO UPDATE SET
+                seconds = stats_voice_daily.seconds + excluded.seconds,
+                channel_name = excluded.channel_name
+            """,
+            (guild_id, user_id, channel_key, channel_name, 1 if is_temp_vc else 0, day_str, seconds),
+        )
+        await db.commit()
+
+
+async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[str]) -> dict:
+    """Fetch 1d/7d/30d message & voice stats, ranks, top channels, and 30d series."""
+    start_day = day_keys_30[0]
+    day_7 = set(day_keys_30[-7:])
+    day_1 = day_keys_30[-1]
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        # User daily messages by channel
+        async with db.execute(
+            """
+            SELECT channel_id, day_str, msg_count
+            FROM stats_messages_daily
+            WHERE guild_id = ? AND user_id = ? AND day_str >= ?
+            """,
+            (guild_id, user_id, start_day),
+        ) as cursor:
+            msg_rows = await cursor.fetchall()
+
+        # User daily voice by channel_key
+        async with db.execute(
+            """
+            SELECT channel_key, channel_name, is_temp_vc, day_str, seconds
+            FROM stats_voice_daily
+            WHERE guild_id = ? AND user_id = ? AND day_str >= ?
+            """,
+            (guild_id, user_id, start_day),
+        ) as cursor:
+            vc_rows = await cursor.fetchall()
+
+        # Guild-wide 30d message totals for rank
+        async with db.execute(
+            """
+            SELECT user_id, SUM(msg_count) AS total
+            FROM stats_messages_daily
+            WHERE guild_id = ? AND day_str >= ?
+            GROUP BY user_id
+            ORDER BY total DESC
+            """,
+            (guild_id, start_day),
+        ) as cursor:
+            msg_lb = await cursor.fetchall()
+
+        # Guild-wide 30d voice totals for rank
+        async with db.execute(
+            """
+            SELECT user_id, SUM(seconds) AS total
+            FROM stats_voice_daily
+            WHERE guild_id = ? AND day_str >= ?
+            GROUP BY user_id
+            ORDER BY total DESC
+            """,
+            (guild_id, start_day),
+        ) as cursor:
+            vc_lb = await cursor.fetchall()
+
+    msg_by_day: dict[str, int] = {}
+    msg_by_ch: dict[int, int] = {}
+    msg_1d = msg_7d = msg_30d = 0
+    for ch_id, d_str, cnt in msg_rows:
+        c = int(cnt)
+        msg_30d += c
+        if d_str in day_7:
+            msg_7d += c
+        if d_str == day_1:
+            msg_1d += c
+        msg_by_day[d_str] = msg_by_day.get(d_str, 0) + c
+        msg_by_ch[int(ch_id)] = msg_by_ch.get(int(ch_id), 0) + c
+
+    vc_by_day: dict[str, float] = {}
+    vc_by_ch: dict[str, tuple[str, bool, float]] = {}
+    vc_1d = vc_7d = vc_30d = 0.0
+    for c_key, c_name, is_temp, d_str, secs in vc_rows:
+        s = float(secs)
+        vc_30d += s
+        if d_str in day_7:
+            vc_7d += s
+        if d_str == day_1:
+            vc_1d += s
+        vc_by_day[d_str] = vc_by_day.get(d_str, 0.0) + s
+        prev = vc_by_ch.get(c_key)
+        vc_by_ch[c_key] = (c_name, bool(is_temp), (prev[2] if prev else 0.0) + s)
+
+    msg_rank = next((i + 1 for i, r in enumerate(msg_lb) if int(r[0]) == user_id and int(r[1]) > 0), None)
+    vc_rank = next((i + 1 for i, r in enumerate(vc_lb) if int(r[0]) == user_id and float(r[1]) > 0), None)
+
+    top_text = max(msg_by_ch.items(), key=lambda x: x[1]) if msg_by_ch else None
+    top_vc = max(vc_by_ch.items(), key=lambda x: x[1][2]) if vc_by_ch else None
+
+    active_days = len({d for d, c in msg_by_day.items() if c > 0} | {d for d, s in vc_by_day.items() if s >= 10})
+
+    return {
+        "msg_1d": msg_1d,
+        "msg_7d": msg_7d,
+        "msg_30d": msg_30d,
+        "msg_rank": msg_rank,
+        "top_text": top_text,  # (channel_id, count) | None
+        "msg_series": [msg_by_day.get(d, 0) for d in day_keys_30],
+        "vc_1d_sec": vc_1d,
+        "vc_7d_sec": vc_7d,
+        "vc_30d_sec": vc_30d,
+        "vc_rank": vc_rank,
+        "top_vc": (top_vc[0], top_vc[1][0], top_vc[1][1], top_vc[1][2]) if top_vc else None,
+        "vc_series": [round(vc_by_day.get(d, 0.0) / 3600.0, 3) for d in day_keys_30],
+        "active_days": active_days,
+    }
+
+
+async def get_voice_leaderboard(guild_id: int, day_keys_30: list[str], limit: int = 15) -> list[tuple[int, float]]:
+    """Return top (user_id, total_seconds) over the 30-day window."""
+    start_day = day_keys_30[0]
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            """
+            SELECT user_id, SUM(seconds) AS total
+            FROM stats_voice_daily
+            WHERE guild_id = ? AND day_str >= ?
+            GROUP BY user_id
+            HAVING total > 0
+            ORDER BY total DESC
+            LIMIT ?
+            """,
+            (guild_id, start_day, limit),
+        ) as cursor:
+            return [(int(r[0]), float(r[1])) for r in await cursor.fetchall()]
