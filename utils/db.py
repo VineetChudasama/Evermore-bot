@@ -1252,9 +1252,12 @@ async def _get_msg_filter_clause(db: aiosqlite.Connection, guild_id: int) -> tup
     return f" AND channel_id NOT IN ({placeholders})", tuple(cids)
 
 
-async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[str]) -> dict:
-    """Fetch 1d/7d/30d message & voice stats, ranks, top channels, and 30d series."""
+async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[str], period_days: int = 30) -> dict:
+    """Fetch 1d/7d/30d message & voice stats, plus ranks/top channels/series for period_days (1, 7, or 30)."""
+    period_days = period_days if period_days in (1, 7, 30) else 30
     start_day = day_keys_30[0]
+    period_keys = day_keys_30[-period_days:]
+    period_start = period_keys[0]
     day_7 = set(day_keys_30[-7:])
     day_1 = day_keys_30[-1]
 
@@ -1283,7 +1286,7 @@ async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[
         ) as cursor:
             vc_rows = await cursor.fetchall()
 
-        # Guild-wide 30d message totals for rank
+        # Guild-wide message totals for rank over selected period_days
         async with db.execute(
             f"""
             SELECT user_id, SUM(msg_count) AS total
@@ -1292,11 +1295,11 @@ async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[
             GROUP BY user_id
             ORDER BY total DESC
             """,
-            (guild_id, start_day, *ch_params),
+            (guild_id, period_start, *ch_params),
         ) as cursor:
             msg_lb = await cursor.fetchall()
 
-        # Guild-wide 30d voice totals for rank
+        # Guild-wide voice totals for rank over selected period_days
         async with db.execute(
             """
             SELECT user_id, SUM(seconds) AS total
@@ -1305,10 +1308,11 @@ async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[
             GROUP BY user_id
             ORDER BY total DESC
             """,
-            (guild_id, start_day),
+            (guild_id, period_start),
         ) as cursor:
             vc_lb = await cursor.fetchall()
 
+    period_set = set(period_keys)
     msg_by_day: dict[str, int] = {}
     msg_by_ch: dict[int, int] = {}
     msg_1d = msg_7d = msg_30d = 0
@@ -1319,8 +1323,9 @@ async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[
             msg_7d += c
         if d_str == day_1:
             msg_1d += c
-        msg_by_day[d_str] = msg_by_day.get(d_str, 0) + c
-        msg_by_ch[int(ch_id)] = msg_by_ch.get(int(ch_id), 0) + c
+        if d_str in period_set:
+            msg_by_day[d_str] = msg_by_day.get(d_str, 0) + c
+            msg_by_ch[int(ch_id)] = msg_by_ch.get(int(ch_id), 0) + c
 
     vc_by_day: dict[str, float] = {}
     vc_by_ch: dict[str, tuple[str, bool, float]] = {}
@@ -1332,9 +1337,10 @@ async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[
             vc_7d += s
         if d_str == day_1:
             vc_1d += s
-        vc_by_day[d_str] = vc_by_day.get(d_str, 0.0) + s
-        prev = vc_by_ch.get(c_key)
-        vc_by_ch[c_key] = (c_name, bool(is_temp), (prev[2] if prev else 0.0) + s)
+        if d_str in period_set:
+            vc_by_day[d_str] = vc_by_day.get(d_str, 0.0) + s
+            prev = vc_by_ch.get(c_key)
+            vc_by_ch[c_key] = (c_name, bool(is_temp), (prev[2] if prev else 0.0) + s)
 
     msg_rank = next((i + 1 for i, r in enumerate(msg_lb) if int(r[0]) == user_id and int(r[1]) > 0), None)
     vc_rank = next((i + 1 for i, r in enumerate(vc_lb) if int(r[0]) == user_id and float(r[1]) > 0), None)
@@ -1345,18 +1351,19 @@ async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[
     active_days = len({d for d, c in msg_by_day.items() if c > 0} | {d for d, s in vc_by_day.items() if s >= 10})
 
     return {
+        "period_days": period_days,
         "msg_1d": msg_1d,
         "msg_7d": msg_7d,
         "msg_30d": msg_30d,
         "msg_rank": msg_rank,
         "top_text": top_text,  # (channel_id, count) | None
-        "msg_series": [msg_by_day.get(d, 0) for d in day_keys_30],
+        "msg_series": [msg_by_day.get(d, 0) for d in period_keys],
         "vc_1d_sec": vc_1d,
         "vc_7d_sec": vc_7d,
         "vc_30d_sec": vc_30d,
         "vc_rank": vc_rank,
         "top_vc": (top_vc[0], top_vc[1][0], top_vc[1][1], top_vc[1][2]) if top_vc else None,
-        "vc_series": [round(vc_by_day.get(d, 0.0) / 3600.0, 3) for d in day_keys_30],
+        "vc_series": [round(vc_by_day.get(d, 0.0) / 3600.0, 3) for d in period_keys],
         "active_days": active_days,
     }
 

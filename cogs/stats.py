@@ -166,14 +166,15 @@ def render_stats_card(
         draw.text((px + 14, py + 33), _truncate_text(draw, val, f_med, pw - 24), font=f_med, fill=TEXT_PRIMARY)
 
     # ── KPI Strip (3 cards) ───────────────────────────────────────────────
+    period_days = int(stats.get("period_days", 30))
     msg_rank_str = f"#{stats['msg_rank']}" if stats["msg_rank"] else "Unranked"
     vc_rank_str = f"#{stats['vc_rank']}" if stats["vc_rank"] else "Unranked"
-    active_str = f"{stats['active_days']} / 30 days"
+    active_str = f"{stats['active_days']} / {period_days} {'day' if period_days == 1 else 'days'}"
 
     kpis = [
-        ("MESSAGE RANK", msg_rank_str, ACCENT_VIOLET),
-        ("VOICE RANK", vc_rank_str, ACCENT_TEAL),
-        ("ACTIVE DAYS (30D)", active_str, ACCENT_AMBER),
+        (f"MESSAGE RANK ({period_days}D)", msg_rank_str, ACCENT_VIOLET),
+        (f"VOICE RANK ({period_days}D)", vc_rank_str, ACCENT_TEAL),
+        (f"ACTIVE DAYS ({period_days}D)", active_str, ACCENT_AMBER),
     ]
     for i, (k_lbl, k_val, accent) in enumerate(kpis):
         kx = 30 + i * 318
@@ -245,10 +246,11 @@ def render_stats_card(
     draw.ellipse((x3 + 26, ty2 + 28, x3 + 34, ty2 + 36), fill=ACCENT_TEAL + (255,))
     draw.text((x3 + 42, ty2 + 24), _truncate_text(draw, top_vc_name, f_sm, col_w - 68), font=f_sm, fill=TEXT_PRIMARY)
 
-    # ── Bottom Row: 30-Day Activity Line Graph ────────────────────────────
+    # ── Bottom Row: Activity Line Graph ───────────────────────────────────
     gx, gy, gw, gh = 30, 406, CANVAS_W - 60, 174
     draw.rounded_rectangle((gx, gy, gx + gw, gy + gh), radius=16, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
-    draw.text((gx + 18, gy + 12), "30-Day Activity Trend", font=f_card_h, fill=TEXT_PRIMARY)
+    trend_title = "Today's Activity (24h)" if period_days == 1 else f"{period_days}-Day Activity Trend"
+    draw.text((gx + 18, gy + 12), trend_title, font=f_card_h, fill=TEXT_PRIMARY)
 
     # Legend
     draw.ellipse((gx + gw - 190, gy + 17, gx + gw - 180, gy + 27), fill=ACCENT_VIOLET + (255,))
@@ -280,25 +282,38 @@ def render_stats_card(
     v_pts = _pts(vc_series, max_v)
 
     base_y = plot_y0 + plot_h
-    if len(m_pts) >= 2:
-        draw.line(m_pts, fill=ACCENT_VIOLET + (255,), width=3)
-        for (px, py), val in zip(m_pts, msg_series):
-            if val > 0:
-                draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=ACCENT_VIOLET + (255,))
-    if len(v_pts) >= 2:
-        draw.line(v_pts, fill=ACCENT_TEAL + (255,), width=3)
-        for (px, py), val in zip(v_pts, vc_series):
-            if val > 0:
-                draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=ACCENT_TEAL + (255,))
+    if n_pts == 1:
+        # 1d view: draw horizontal baseline + centered markers for today's counts
+        m_y = m_pts[0][1]
+        v_y = v_pts[0][1]
+        draw.line((plot_x0, m_y, plot_x0 + plot_w, m_y), fill=ACCENT_VIOLET + (255,), width=3)
+        draw.line((plot_x0, v_y, plot_x0 + plot_w, v_y), fill=ACCENT_TEAL + (255,), width=3)
+        draw.ellipse((plot_x0 + plot_w // 2 - 5, m_y - 5, plot_x0 + plot_w // 2 + 5, m_y + 5), fill=ACCENT_VIOLET + (255,))
+        draw.ellipse((plot_x0 + plot_w // 2 - 5, v_y - 5, plot_x0 + plot_w // 2 + 5, v_y + 5), fill=ACCENT_TEAL + (255,))
+        draw.text((plot_x0, base_y + 6), "00:00 UTC", font=f_xs, fill=TEXT_MUTED)
+        today_lbl = "Today"
+        draw.text((plot_x0 + plot_w - int(draw.textlength(today_lbl, font=f_xs)), base_y + 6), today_lbl, font=f_xs, fill=TEXT_MUTED)
+    else:
+        if len(m_pts) >= 2:
+            draw.line(m_pts, fill=ACCENT_VIOLET + (255,), width=3)
+            for (px, py), val in zip(m_pts, msg_series):
+                if val > 0:
+                    draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=ACCENT_VIOLET + (255,))
+        if len(v_pts) >= 2:
+            draw.line(v_pts, fill=ACCENT_TEAL + (255,), width=3)
+            for (px, py), val in zip(v_pts, vc_series):
+                if val > 0:
+                    draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=ACCENT_TEAL + (255,))
 
-    draw.text((plot_x0, base_y + 6), "30d ago", font=f_xs, fill=TEXT_MUTED)
-    mid_lbl = "15d ago"
-    draw.text((plot_x0 + plot_w // 2 - int(draw.textlength(mid_lbl, font=f_xs) // 2), base_y + 6), mid_lbl, font=f_xs, fill=TEXT_MUTED)
-    today_lbl = "Today"
-    draw.text((plot_x0 + plot_w - int(draw.textlength(today_lbl, font=f_xs)), base_y + 6), today_lbl, font=f_xs, fill=TEXT_MUTED)
+        draw.text((plot_x0, base_y + 6), f"{period_days}d ago", font=f_xs, fill=TEXT_MUTED)
+        mid_lbl = f"{period_days // 2}d ago"
+        draw.text((plot_x0 + plot_w // 2 - int(draw.textlength(mid_lbl, font=f_xs) // 2), base_y + 6), mid_lbl, font=f_xs, fill=TEXT_MUTED)
+        today_lbl = "Today"
+        draw.text((plot_x0 + plot_w - int(draw.textlength(today_lbl, font=f_xs)), base_y + 6), today_lbl, font=f_xs, fill=TEXT_MUTED)
 
     # Footer
-    draw.text((30, CANVAS_H - 30), "Evermore Analytics  •  Last 30 Days (UTC)", font=f_xs, fill=TEXT_MUTED)
+    period_foot = "Today (UTC)" if period_days == 1 else f"Last {period_days} Days (UTC)"
+    draw.text((30, CANVAS_H - 30), f"Evermore Analytics  •  {period_foot}", font=f_xs, fill=TEXT_MUTED)
     r_foot = "Temp VCs grouped per member"
     draw.text((CANVAS_W - 30 - int(draw.textlength(r_foot, font=f_xs)), CANVAS_H - 30), r_foot, font=f_xs, fill=TEXT_MUTED)
 
@@ -557,6 +572,49 @@ def render_stats_top_card(
     return buf.getvalue()
 
 
+class StatsPeriodView(discord.ui.View):
+    """Buttons below /stats to switch between 1d, 7d, and 30d views."""
+
+    def __init__(self, cog: "Stats", guild_id: int, target_id: int, active_days: int = 30) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.target_id = target_id
+        self.active_days = active_days
+        self._sync_styles()
+
+    def _sync_styles(self) -> None:
+        self.btn_1d.style = discord.ButtonStyle.primary if self.active_days == 1 else discord.ButtonStyle.secondary
+        self.btn_7d.style = discord.ButtonStyle.primary if self.active_days == 7 else discord.ButtonStyle.secondary
+        self.btn_30d.style = discord.ButtonStyle.primary if self.active_days == 30 else discord.ButtonStyle.secondary
+
+    async def _switch(self, interaction: discord.Interaction, days: int) -> None:
+        guild = interaction.guild or self.cog.bot.get_guild(self.guild_id)
+        if not guild:
+            return
+        member = guild.get_member(self.target_id)
+        if not member:
+            await interaction.response.send_message("Member is no longer in this server.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        self.active_days = days
+        self._sync_styles()
+        file = await self.cog._generate_stats_file(guild, member, period_days=days)
+        await interaction.edit_original_response(attachments=[file], view=self)
+
+    @discord.ui.button(label="1d", style=discord.ButtonStyle.secondary)
+    async def btn_1d(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._switch(interaction, 1)
+
+    @discord.ui.button(label="7d", style=discord.ButtonStyle.secondary)
+    async def btn_7d(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._switch(interaction, 7)
+
+    @discord.ui.button(label="30d", style=discord.ButtonStyle.primary)
+    async def btn_30d(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._switch(interaction, 30)
+
+
 class Stats(commands.Cog):
     """30-day Message & Voice Activity tracking (including unified Temp VC hours)."""
 
@@ -688,10 +746,10 @@ class Stats(commands.Cog):
             pass
         return None
 
-    async def _generate_stats_file(self, guild: discord.Guild, target: discord.Member) -> discord.File:
+    async def _generate_stats_file(self, guild: discord.Guild, target: discord.Member, period_days: int = 30) -> discord.File:
         await self._flush_session(guild.id, target.id, time.time(), keep_active=True)
         days = _day_keys_30()
-        stats = await get_user_stats_summary(guild.id, target.id, days)
+        stats = await get_user_stats_summary(guild.id, target.id, days, period_days=period_days)
 
         if stats["top_text"]:
             ch = guild.get_channel(stats["top_text"][0])
@@ -735,8 +793,9 @@ class Stats(commands.Cog):
             return
         await interaction.response.defer()
         target = member or interaction.user
-        file = await self._generate_stats_file(interaction.guild, target)
-        await interaction.followup.send(file=file)
+        file = await self._generate_stats_file(interaction.guild, target, period_days=30)
+        view = StatsPeriodView(self, interaction.guild.id, target.id, active_days=30)
+        await interaction.followup.send(file=file, view=view)
 
     @commands.command(name="stats", aliases=["stat", "mystats"])
     @commands.guild_only()
@@ -745,8 +804,9 @@ class Stats(commands.Cog):
             return
         target = member or ctx.author
         async with ctx.typing():
-            file = await self._generate_stats_file(ctx.guild, target)
-        await ctx.reply(file=file, mention_author=False)
+            file = await self._generate_stats_file(ctx.guild, target, period_days=30)
+        view = StatsPeriodView(self, ctx.guild.id, target.id, active_days=30)
+        await ctx.reply(file=file, view=view, mention_author=False)
 
     async def _build_vc_lb_embed(self, guild: discord.Guild) -> discord.Embed:
         await self._flush_all_sessions(keep_active=True)
