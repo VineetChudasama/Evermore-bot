@@ -273,6 +273,16 @@ async def init_db() -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS autoreactors (
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                emojis_json TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (guild_id, channel_id)
+            )
+            """
+        )
         await db.commit()
 
 
@@ -1505,3 +1515,50 @@ async def get_stats_top(guild_id: int, day_keys_30: list[str]) -> dict:
         "top_vc_users": top_vc_users,
         "top_vc_channels": top_vc_channels,
     }
+
+
+# ── AutoReactor ────────────────────────────────────────────────────────
+
+
+async def get_autoreactors(guild_id: int) -> dict[int, list[str]]:
+    """Return {channel_id: [emoji_str, ...]} for a guild."""
+    import json
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT channel_id, emojis_json FROM autoreactors WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+    out: dict[int, list[str]] = {}
+    for ch_id, raw in rows:
+        try:
+            ems = [str(x) for x in json.loads(raw or "[]") if str(x).strip()]
+        except Exception:
+            ems = []
+        if ems:
+            out[int(ch_id)] = ems
+    return out
+
+
+async def set_autoreactor(guild_id: int, channel_id: int, emojis: list[str]) -> None:
+    """Set or clear auto-reaction emojis for a channel."""
+    import json
+
+    clean = [e.strip() for e in emojis if e.strip()]
+    async with aiosqlite.connect(DB_PATH) as db:
+        if not clean:
+            await db.execute(
+                "DELETE FROM autoreactors WHERE guild_id = ? AND channel_id = ?",
+                (guild_id, channel_id),
+            )
+        else:
+            await db.execute(
+                """
+                INSERT INTO autoreactors (guild_id, channel_id, emojis_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET emojis_json = excluded.emojis_json
+                """,
+                (guild_id, channel_id, json.dumps(clean, separators=(",", ":"))),
+            )
+        await db.commit()

@@ -20,6 +20,7 @@ from utils.db import (
     get_active_tracking_giveaways,
     get_afk,
     get_all_module_configs,
+    get_autoreactors,
     get_giveaway,
     get_giveaway_entries,
     get_giveaway_stats,
@@ -42,6 +43,7 @@ from utils.db import (
     save_member_invite,
     save_module_config,
     set_afk,
+    set_autoreactor,
     set_giveaway_channel_config,
     set_giveaway_track_mode,
     update_guild_setting,
@@ -737,6 +739,129 @@ class GiveawayConfigPickerView(discord.ui.View):
         await interaction.response.edit_message(embed=view.build_embed(), view=view)
 
 
+class AutoReactorEmojisModal(discord.ui.Modal, title="Set Auto-Reaction Emojis"):
+    emojis_input = discord.ui.TextInput(
+        label="Emojis (space or comma separated)",
+        placeholder="e.g. 🔥 ❤️ 😂 <:custom:123456789>",
+        max_length=300,
+    )
+
+    def __init__(self, view: "AutoReactorView", channel_id: int, current_emojis: list[str]) -> None:
+        super().__init__()
+        self.ar_view = view
+        self.channel_id = channel_id
+        if current_emojis:
+            self.emojis_input.default = " ".join(current_emojis)[:300]
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw = self.emojis_input.value.replace(",", " ").split()
+        emojis = [e.strip() for e in raw if e.strip()][:10]
+        if not emojis:
+            await interaction.response.send_message("Please enter at least one emoji.", ephemeral=True)
+            return
+        await set_autoreactor(self.ar_view.guild.id, self.channel_id, emojis)
+        await self.ar_view.cog.reload_autoreact_cache(self.ar_view.guild.id)
+        await self.ar_view.refresh(interaction)
+
+
+class AutoReactorView(discord.ui.View):
+    """Interactive setup panel for channel auto-reactions."""
+
+    def __init__(self, cog: "Community", guild: discord.Guild, author_id: int, selected_channel_id: int | None = None) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.guild = guild
+        self.author_id = author_id
+        self.selected_channel_id = selected_channel_id
+        self._routes: dict[int, list[str]] = {}
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Open your own panel with `/autoreactor`.", ephemeral=True)
+            return False
+        return True
+
+    async def load(self) -> None:
+        self._routes = await self.cog._get_autoreactors(self.guild.id)
+        if self.selected_channel_id is None and self._routes:
+            self.selected_channel_id = next(iter(self._routes))
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        self.clear_items()
+        ch_sel = discord.ui.ChannelSelect(
+            placeholder="Select a channel to configure auto-reactions...",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news, discord.ChannelType.forum],
+            min_values=1,
+            max_values=1,
+            row=0,
+        )
+        ch_sel.callback = self._on_pick_channel  # type: ignore[method-assign]
+        self.add_item(ch_sel)
+
+        btn_set = discord.ui.Button(
+            label="Set / Edit Emojis",
+            emoji="✨",
+            style=discord.ButtonStyle.primary,
+            disabled=(self.selected_channel_id is None),
+            row=1,
+        )
+        btn_set.callback = self._on_set_emojis  # type: ignore[method-assign]
+        self.add_item(btn_set)
+
+        btn_del = discord.ui.Button(
+            label="Remove Channel",
+            emoji="🗑️",
+            style=discord.ButtonStyle.danger,
+            disabled=(self.selected_channel_id is None or self.selected_channel_id not in self._routes),
+            row=1,
+        )
+        btn_del.callback = self._on_remove  # type: ignore[method-assign]
+        self.add_item(btn_del)
+
+    def build_embed(self) -> discord.Embed:
+        if self._routes:
+            lines = []
+            for cid, ems in self._routes.items():
+                marker = "👉 " if cid == self.selected_channel_id else "• "
+                lines.append(f"{marker}<#{cid}> → {' '.join(ems)}")
+            desc = "\n".join(lines[:20])
+        else:
+            desc = "*No auto-reactor channels configured yet. Select a channel below and click **Set / Edit Emojis**.*"
+        sel_txt = f"<#{self.selected_channel_id}>" if self.selected_channel_id else "`None`"
+        embed = make_embed(
+            "⚡  AutoReactor Setup",
+            f"Automatically react to every new message in selected channels.\n\n**Selected Channel:** {sel_txt}\n\n{desc}",
+            discord.Color.purple(),
+        )
+        embed.set_footer(text="Supports standard Unicode emojis and custom server emojis (up to 10 per channel).")
+        return embed
+
+    async def refresh(self, interaction: discord.Interaction) -> None:
+        await self.load()
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=self.build_embed(), view=self)
+        else:
+            await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_pick_channel(self, interaction: discord.Interaction) -> None:
+        self.selected_channel_id = int(interaction.data["values"][0])  # type: ignore[index]
+        await self.refresh(interaction)
+
+    async def _on_set_emojis(self, interaction: discord.Interaction) -> None:
+        if not self.selected_channel_id:
+            return
+        cur = self._routes.get(self.selected_channel_id, [])
+        await interaction.response.send_modal(AutoReactorEmojisModal(self, self.selected_channel_id, cur))
+
+    async def _on_remove(self, interaction: discord.Interaction) -> None:
+        if not self.selected_channel_id:
+            return
+        await set_autoreactor(self.guild.id, self.selected_channel_id, [])
+        await self.cog.reload_autoreact_cache(self.guild.id)
+        await self.refresh(interaction)
+
+
 class Community(commands.Cog):
     """Giveaways, server role directory, welcome greetings, and emoji/sticker tools."""
 
@@ -747,6 +872,7 @@ class Community(commands.Cog):
         self._invite_cache: dict[int, dict[str, int]] = {}
         self._vanity_cache: dict[int, tuple[str | None, int]] = {}
         self._msg_cfg_cache: dict[int, dict] = {}
+        self._autoreact_cache: dict[int, dict[int, list[str]]] = {}
 
     async def cog_load(self) -> None:
         for record in await get_active_giveaways():
@@ -1854,11 +1980,6 @@ class Community(commands.Cog):
         view = MessageTrackingView(self, interaction.guild, interaction.user.id, cfg)
         await interaction.response.send_message(embed=self._build_msg_tracking_embed(cfg), view=view, ephemeral=True)
 
-    @app_commands.command(name="tracking_config", description="Open the tracking config panel to choose channels to include or exclude.")
-    @app_commands.guild_only()
-    async def tracking_config(self, interaction: discord.Interaction) -> None:
-        await self.msgtracking.callback(self, interaction)
-
     @commands.command(
         name="msgtracking",
         aliases=["trackmessages", "msgconfig", "msgsettings", "trackingconfig", "trackconfig", "tracking"],
@@ -1873,6 +1994,101 @@ class Community(commands.Cog):
         cfg = await self._get_msg_tracking_cfg(ctx.guild.id)
         view = MessageTrackingView(self, ctx.guild, ctx.author.id, cfg)
         await ctx.reply(embed=self._build_msg_tracking_embed(cfg), view=view, mention_author=False)
+
+    # ── AutoReactor ───────────────────────────────────────────────────────
+
+    async def _get_autoreactors(self, guild_id: int) -> dict[int, list[str]]:
+        if guild_id not in self._autoreact_cache:
+            self._autoreact_cache[guild_id] = await get_autoreactors(guild_id)
+        return self._autoreact_cache[guild_id]
+
+    async def reload_autoreact_cache(self, guild_id: int) -> None:
+        self._autoreact_cache[guild_id] = await get_autoreactors(guild_id)
+
+    @app_commands.command(name="autoreactor", description="Setup or manage automatic emoji reactions for channels.")
+    @app_commands.describe(
+        channel="Optional channel to configure directly",
+        emojis="Space/comma-separated emojis to auto-react with (leave empty to open panel or remove)",
+        action="Set emojis, remove channel, or open the interactive panel",
+    )
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="Panel (Interactive)", value="panel"),
+            app_commands.Choice(name="Set Emojis", value="set"),
+            app_commands.Choice(name="Remove Channel", value="remove"),
+        ]
+    )
+    @app_commands.guild_only()
+    async def autoreactor(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel | None = None,
+        emojis: str | None = None,
+        action: app_commands.Choice[str] | None = None,
+    ) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+        if not (interaction.user.guild_permissions.administrator or interaction.user.guild_permissions.manage_guild):
+            await interaction.response.send_message("Manage Server or Administrator permission is required.", ephemeral=True)
+            return
+
+        act = action.value if action else ("set" if (channel and emojis) else "panel")
+        if act == "remove":
+            if not channel:
+                await interaction.response.send_message("Select a `channel` to remove auto-reactions from.", ephemeral=True)
+                return
+            await set_autoreactor(interaction.guild.id, channel.id, [])
+            await self.reload_autoreact_cache(interaction.guild.id)
+            await interaction.response.send_message(f"🗑️ Removed auto-reactions from {channel.mention}.", ephemeral=True)
+            return
+
+        if act == "set" and channel and emojis:
+            parsed = [e.strip() for e in emojis.replace(",", " ").split() if e.strip()][:10]
+            if not parsed:
+                await interaction.response.send_message("Provide at least one valid emoji.", ephemeral=True)
+                return
+            await set_autoreactor(interaction.guild.id, channel.id, parsed)
+            await self.reload_autoreact_cache(interaction.guild.id)
+            await interaction.response.send_message(
+                f"⚡ AutoReactor set for {channel.mention}: {' '.join(parsed)}",
+                ephemeral=True,
+            )
+            return
+
+        view = AutoReactorView(self, interaction.guild, interaction.user.id, channel.id if channel else None)
+        await view.load()
+        await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
+
+    @commands.command(name="autoreactor", aliases=["autoreact", "ar"])
+    @commands.guild_only()
+    async def prefix_autoreactor(
+        self,
+        ctx: commands.Context,
+        channel: discord.TextChannel | None = None,
+        *,
+        emojis: str | None = None,
+    ) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return
+        if not (ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_guild):
+            await ctx.reply("Manage Server or Administrator permission is required.", delete_after=6, mention_author=False)
+            return
+        if channel and emojis:
+            if emojis.strip().lower() in ("remove", "clear", "off", "delete"):
+                await set_autoreactor(ctx.guild.id, channel.id, [])
+                await self.reload_autoreact_cache(ctx.guild.id)
+                await ctx.reply(f"🗑️ Removed auto-reactions from {channel.mention}.", mention_author=False)
+                return
+            parsed = [e.strip() for e in emojis.replace(",", " ").split() if e.strip()][:10]
+            if parsed:
+                await set_autoreactor(ctx.guild.id, channel.id, parsed)
+                await self.reload_autoreact_cache(ctx.guild.id)
+                await ctx.reply(f"⚡ AutoReactor set for {channel.mention}: {' '.join(parsed)}", mention_author=False)
+                return
+
+        view = AutoReactorView(self, ctx.guild, ctx.author.id, channel.id if channel else None)
+        await view.load()
+        await ctx.reply(embed=view.build_embed(), view=view, mention_author=False)
 
     @app_commands.command(name="reset_messages", description="Reset message count to 0 for a member or everyone.")
     @app_commands.describe(member="Member to reset (leave empty to reset everyone)")
@@ -1977,6 +2193,15 @@ class Community(commands.Cog):
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
             return
+
+        # AutoReactor: react to messages in configured channels
+        ar_routes = await self._get_autoreactors(message.guild.id)
+        if message.channel.id in ar_routes:
+            for em in ar_routes[message.channel.id]:
+                try:
+                    await message.add_reaction(em)
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
 
         # 0. Track message count respecting server-wide and per-giveaway channel settings
         msg_cfg = await self._get_msg_tracking_cfg(message.guild.id)
