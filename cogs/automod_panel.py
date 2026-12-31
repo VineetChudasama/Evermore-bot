@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict, deque
 from copy import deepcopy
 from datetime import timedelta
@@ -1064,15 +1065,50 @@ class AutoModPanel(commands.Cog):
 
     # ── Multi-Channel Logging Listeners ───────────────────────────────────
 
+    @staticmethod
+    async def _find_audit_actor(
+        guild: discord.Guild,
+        action: discord.AuditLogAction,
+        *,
+        target_id: int | None = None,
+        channel_id: int | None = None,
+        max_age_sec: float = 10.0,
+    ) -> tuple[discord.abc.User | None, str | None]:
+        """Look up the recent audit log actor for delete/kick/disconnect/move events."""
+        await asyncio.sleep(0.6)
+        now = discord.utils.utcnow()
+        try:
+            async for entry in guild.audit_logs(limit=6, action=action):
+                if (now - entry.created_at).total_seconds() > max_age_sec:
+                    break
+                if target_id is not None and (not entry.target or getattr(entry.target, "id", None) != target_id):
+                    continue
+                if channel_id is not None:
+                    extra_ch = getattr(entry.extra, "channel", None)
+                    if not extra_ch or getattr(extra_ch, "id", None) != channel_id:
+                        continue
+                return entry.user, entry.reason
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        return None, None
+
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message) -> None:
         if not message.guild or message.author.bot:
             return
+        actor, _ = await self._find_audit_actor(
+            message.guild,
+            discord.AuditLogAction.message_delete,
+            target_id=message.author.id,
+            channel_id=message.channel.id,
+        )
+        deleted_by = f"{actor.mention} (`{actor.id}`)" if actor else f"{message.author.mention} *(Author / Self)*"
         embed = make_embed(
             "🗑️  Message Deleted",
             f"**Author:** {message.author.mention} (`{message.author.id}`)\n"
+            f"**Deleted By:** {deleted_by}\n"
             f"**Channel:** {message.channel.mention}\n"
-            f"**Content:** {message.content[:1000] if message.content else '*No text*'}",
+            f"**Content:** {message.content[:1000] if message.content else '*No text / Attachment*'}",
             discord.Color.red(),
         )
         await self._send_log(message.guild.id, "delete_edit", embed)
@@ -1104,6 +1140,24 @@ class AutoModPanel(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
+        actor, reason = await self._find_audit_actor(
+            member.guild,
+            discord.AuditLogAction.kick,
+            target_id=member.id,
+        )
+        if actor:
+            kick_embed = make_embed(
+                "👢  Member Kicked",
+                f"**Member:** {member} (`{member.id}`)\n"
+                f"**Kicked By:** {actor.mention} (`{actor.id}`)\n"
+                f"**Reason:** {reason or 'No reason provided'}\n"
+                f"**Member Count:** `{member.guild.member_count}`",
+                discord.Color.orange(),
+            )
+            await self._send_log(member.guild.id, "mod", kick_embed)
+            await self._send_log(member.guild.id, "join_leave", kick_embed)
+            return
+
         embed = make_embed(
             "📤  Member Left",
             f"**Member:** {member} (`{member.id}`)\n"
@@ -1130,15 +1184,79 @@ class AutoModPanel(commands.Cog):
         if before.channel == after.channel:
             return
         if not before.channel and after.channel:
-            desc = f"**Member:** {member.mention}\n**Joined:** {after.channel.mention}"
+            title = "🎙️  Joined Voice Channel"
+            desc = f"**Member:** {member.mention} (`{member.id}`)\n**Channel:** {after.channel.mention}"
             color = discord.Color.green()
         elif before.channel and not after.channel:
-            desc = f"**Member:** {member.mention}\n**Left:** {before.channel.mention}"
-            color = discord.Color.red()
+            actor, _ = await self._find_audit_actor(
+                member.guild,
+                discord.AuditLogAction.member_disconnect,
+                max_age_sec=8.0,
+            )
+            if actor and actor.id != member.id:
+                title = "🔌  Disconnected from Voice"
+                desc = (
+                    f"**Member:** {member.mention} (`{member.id}`)\n"
+                    f"**Channel:** {before.channel.mention}\n"
+                    f"**Disconnected By:** {actor.mention} (`{actor.id}`)"
+                )
+                color = discord.Color.orange()
+            else:
+                title = "🎙️  Left Voice Channel"
+                desc = f"**Member:** {member.mention} (`{member.id}`)\n**Channel:** {before.channel.mention}"
+                color = discord.Color.red()
         else:
-            desc = f"**Member:** {member.mention}\n**Moved:** {before.channel.mention} → {after.channel.mention}"  # type: ignore[union-attr]
+            actor, _ = await self._find_audit_actor(
+                member.guild,
+                discord.AuditLogAction.member_move,
+                max_age_sec=8.0,
+            )
+            title = "🔀  Moved Voice Channel"
+            desc = f"**Member:** {member.mention} (`{member.id}`)\n**Moved:** {before.channel.mention} → {after.channel.mention}"  # type: ignore[union-attr]
+            if actor and actor.id != member.id:
+                desc += f"\n**Moved By:** {actor.mention} (`{actor.id}`)"
             color = discord.Color.blurple()
-        await self._send_log(member.guild.id, "voice", make_embed("🎙️  Voice State Changed", desc, color))
+        await self._send_log(member.guild.id, "voice", make_embed(title, desc, color))
+
+    @commands.Cog.listener()
+    async def on_command_completion(self, ctx: commands.Context) -> None:
+        if not ctx.guild or ctx.author.bot or not ctx.command:
+            return
+        raw_args = ctx.message.content.split(None, 1)
+        arg_str = raw_args[1][:400] if len(raw_args) > 1 else "*None*"
+        embed = make_embed(
+            "⌨️  Prefix Command Used",
+            f"**Command:** `{ctx.prefix}{ctx.command.qualified_name}`\n"
+            f"**User:** {ctx.author.mention} (`{ctx.author.id}`)\n"
+            f"**Channel:** {ctx.channel.mention}\n"
+            f"**Arguments:** `{arg_str}`",
+            discord.Color.blurple(),
+        )
+        await self._send_log(ctx.guild.id, "bot", embed)
+
+    @commands.Cog.listener()
+    async def on_app_command_completion(
+        self,
+        interaction: discord.Interaction,
+        command: app_commands.Command | app_commands.ContextMenu,
+    ) -> None:
+        if not interaction.guild:
+            return
+        opts = getattr(interaction.namespace, "__dict__", {}) or {}
+        if opts:
+            fmt_opts = ", ".join(f"{k}: `{str(v)[:60]}`" for k, v in opts.items())
+        else:
+            fmt_opts = "*None*"
+        ch_txt = interaction.channel.mention if hasattr(interaction.channel, "mention") else "`Unknown`"
+        embed = make_embed(
+            "⚡  Slash Command Used",
+            f"**Command:** `/{command.qualified_name}`\n"
+            f"**User:** {interaction.user.mention} (`{interaction.user.id}`)\n"
+            f"**Channel:** {ch_txt}\n"
+            f"**Options:** {fmt_opts[:500]}",
+            discord.Color.blurple(),
+        )
+        await self._send_log(interaction.guild.id, "bot", embed)
 
     @commands.Cog.listener()
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:

@@ -223,11 +223,18 @@ def _draw_activity_chart(
         if val > 0:
             draw.ellipse((px - 3 * S, py - 3 * S, px + 3 * S, py + 3 * S), fill=ACCENT_TEAL + (255,))
 
-    draw.text((plot_x0, plot_y1 + 7 * S), f"{period_days}d ago", font=f_xs, fill=TEXT_DIM)
-    mid_lbl = f"{period_days // 2}d ago"
-    draw.text(((plot_x0 + plot_x1) // 2 - draw.textlength(mid_lbl, font=f_xs) / 2, plot_y1 + 7 * S), mid_lbl, font=f_xs, fill=TEXT_DIM)
-    tl = "Today"
-    draw.text((plot_x1 - draw.textlength(tl, font=f_xs), plot_y1 + 7 * S), tl, font=f_xs, fill=TEXT_DIM)
+    if period_days == 1:
+        draw.text((plot_x0, plot_y1 + 7 * S), "00:00 UTC", font=f_xs, fill=TEXT_DIM)
+        mid_lbl = "12:00 UTC"
+        draw.text(((plot_x0 + plot_x1) // 2 - draw.textlength(mid_lbl, font=f_xs) / 2, plot_y1 + 7 * S), mid_lbl, font=f_xs, fill=TEXT_DIM)
+        tl = "23:00 UTC"
+        draw.text((plot_x1 - draw.textlength(tl, font=f_xs), plot_y1 + 7 * S), tl, font=f_xs, fill=TEXT_DIM)
+    else:
+        draw.text((plot_x0, plot_y1 + 7 * S), f"{period_days}d ago", font=f_xs, fill=TEXT_DIM)
+        mid_lbl = f"{period_days // 2}d ago"
+        draw.text(((plot_x0 + plot_x1) // 2 - draw.textlength(mid_lbl, font=f_xs) / 2, plot_y1 + 7 * S), mid_lbl, font=f_xs, fill=TEXT_DIM)
+        tl = "Today"
+        draw.text((plot_x1 - draw.textlength(tl, font=f_xs), plot_y1 + 7 * S), tl, font=f_xs, fill=TEXT_DIM)
 
 
 def _paste_circle_avatar(img: Image.Image, draw: ImageDraw.ImageDraw, avatar_bytes: bytes | None, x: int, y: int, size: int, ring_color: tuple[int, int, int]) -> None:
@@ -630,15 +637,18 @@ class Stats(commands.Cog):
         if end_ts <= start_ts:
             return
 
-        # Split cleanly across UTC day boundaries if a session spans midnight
+        # Split cleanly across UTC hour boundaries for both daily and 24h hourly charts
         cur_ts = start_ts
         while cur_ts < end_ts:
             cur_dt = datetime.fromtimestamp(cur_ts, tz=timezone.utc)
-            next_mid = (cur_dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-            chunk_end = min(end_ts, next_mid)
+            next_hr = (cur_dt + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0).timestamp()
+            chunk_end = min(end_ts, next_hr)
             secs = chunk_end - cur_ts
             if secs >= 1.0:
-                await record_daily_voice(guild_id, user_id, c_key, c_name, is_temp, cur_dt.date().isoformat(), secs)
+                await record_daily_voice(
+                    guild_id, user_id, c_key, c_name, is_temp,
+                    cur_dt.date().isoformat(), secs, hour_utc=cur_dt.hour,
+                )
             cur_ts = chunk_end
 
         if keep_active:
@@ -674,8 +684,11 @@ class Stats(commands.Cog):
             in_list = (ch_id in cids) or (parent_id is not None and parent_id in cids)
             if (mode == "exclude" and in_list) or (mode == "include" and not in_list):
                 return
-        day_str = datetime.now(timezone.utc).date().isoformat()
-        await record_daily_message(message.guild.id, message.author.id, message.channel.id, day_str)
+        now_utc = datetime.now(timezone.utc)
+        await record_daily_message(
+            message.guild.id, message.author.id, message.channel.id,
+            now_utc.date().isoformat(), hour_utc=now_utc.hour,
+        )
 
     @commands.Cog.listener()
     async def on_voice_state_update(

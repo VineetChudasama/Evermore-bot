@@ -283,6 +283,31 @@ async def init_db() -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stats_messages_hourly (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                day_str TEXT NOT NULL,
+                hour_utc INTEGER NOT NULL,
+                msg_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id, channel_id, day_str, hour_utc)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stats_voice_hourly (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                day_str TEXT NOT NULL,
+                hour_utc INTEGER NOT NULL,
+                seconds REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id, day_str, hour_utc)
+            )
+            """
+        )
         await db.commit()
 
 
@@ -1196,8 +1221,8 @@ async def get_ongoing_giveaways(guild_id: int, limit: int = 25) -> list[dict]:
 # ── Detailed 30-Day Activity & Voice Stats ─────────────────────────────
 
 
-async def record_daily_message(guild_id: int, user_id: int, channel_id: int, day_str: str) -> None:
-    """Increment daily per-channel message count for /stats."""
+async def record_daily_message(guild_id: int, user_id: int, channel_id: int, day_str: str, hour_utc: int | None = None) -> None:
+    """Increment daily (and optional UTC hourly) per-channel message count for /stats."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
@@ -1208,6 +1233,16 @@ async def record_daily_message(guild_id: int, user_id: int, channel_id: int, day
             """,
             (guild_id, user_id, channel_id, day_str),
         )
+        if hour_utc is not None:
+            await db.execute(
+                """
+                INSERT INTO stats_messages_hourly (guild_id, user_id, channel_id, day_str, hour_utc, msg_count)
+                VALUES (?, ?, ?, ?, ?, 1)
+                ON CONFLICT(guild_id, user_id, channel_id, day_str, hour_utc) DO UPDATE SET
+                    msg_count = stats_messages_hourly.msg_count + 1
+                """,
+                (guild_id, user_id, channel_id, day_str, int(hour_utc)),
+            )
         await db.commit()
 
 
@@ -1219,8 +1254,9 @@ async def record_daily_voice(
     is_temp_vc: bool,
     day_str: str,
     seconds: float,
+    hour_utc: int | None = None,
 ) -> None:
-    """Add voice seconds to daily per-channel (or unified temp_vc) stats."""
+    """Add voice seconds to daily (and optional UTC hourly) stats."""
     if seconds <= 0:
         return
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1234,6 +1270,16 @@ async def record_daily_voice(
             """,
             (guild_id, user_id, channel_key, channel_name, 1 if is_temp_vc else 0, day_str, seconds),
         )
+        if hour_utc is not None:
+            await db.execute(
+                """
+                INSERT INTO stats_voice_hourly (guild_id, user_id, day_str, hour_utc, seconds)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id, day_str, hour_utc) DO UPDATE SET
+                    seconds = stats_voice_hourly.seconds + excluded.seconds
+                """,
+                (guild_id, user_id, day_str, int(hour_utc), seconds),
+            )
         await db.commit()
 
 
@@ -1360,6 +1406,37 @@ async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[
 
     active_days = len({d for d, c in msg_by_day.items() if c > 0} | {d for d, s in vc_by_day.items() if s >= 10})
 
+    if period_days == 1:
+        async with aiosqlite.connect(DB_PATH) as db:
+            ch_clause, ch_params = await _get_msg_filter_clause(db, guild_id)
+            async with db.execute(
+                f"""
+                SELECT hour_utc, SUM(msg_count)
+                FROM stats_messages_hourly
+                WHERE guild_id = ? AND user_id = ? AND day_str = ?{ch_clause}
+                GROUP BY hour_utc
+                """,
+                (guild_id, user_id, day_1, *ch_params),
+            ) as cursor:
+                hm_rows = await cursor.fetchall()
+            async with db.execute(
+                """
+                SELECT hour_utc, SUM(seconds)
+                FROM stats_voice_hourly
+                WHERE guild_id = ? AND user_id = ? AND day_str = ?
+                GROUP BY hour_utc
+                """,
+                (guild_id, user_id, day_1),
+            ) as cursor:
+                hv_rows = await cursor.fetchall()
+        hm = {int(r[0]): int(r[1]) for r in hm_rows}
+        hv = {int(r[0]): float(r[1]) / 3600.0 for r in hv_rows}
+        msg_series_out = [hm.get(h, 0) for h in range(24)]
+        vc_series_out = [round(hv.get(h, 0.0), 3) for h in range(24)]
+    else:
+        msg_series_out = [msg_by_day.get(d, 0) for d in period_keys]
+        vc_series_out = [round(vc_by_day.get(d, 0.0) / 3600.0, 3) for d in period_keys]
+
     return {
         "period_days": period_days,
         "msg_1d": msg_1d,
@@ -1367,13 +1444,13 @@ async def get_user_stats_summary(guild_id: int, user_id: int, day_keys_30: list[
         "msg_30d": msg_30d,
         "msg_rank": msg_rank,
         "top_text": top_text,  # (channel_id, count) | None
-        "msg_series": [msg_by_day.get(d, 0) for d in period_keys],
+        "msg_series": msg_series_out,
         "vc_1d_sec": vc_1d,
         "vc_7d_sec": vc_7d,
         "vc_30d_sec": vc_30d,
         "vc_rank": vc_rank,
         "top_vc": (top_vc[0], top_vc[1][0], top_vc[1][1], top_vc[1][2]) if top_vc else None,
-        "vc_series": [round(vc_by_day.get(d, 0.0) / 3600.0, 3) for d in period_keys],
+        "vc_series": vc_series_out,
         "active_days": active_days,
     }
 
