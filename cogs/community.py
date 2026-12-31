@@ -799,6 +799,15 @@ class AutoReactorView(discord.ui.View):
         ch_sel.callback = self._on_pick_channel  # type: ignore[method-assign]
         self.add_item(ch_sel)
 
+        btn_all = discord.ui.Button(
+            label="All Channels",
+            emoji="🌐",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        btn_all.callback = self._on_pick_all_channels  # type: ignore[method-assign]
+        self.add_item(btn_all)
+
         btn_set = discord.ui.Button(
             label="Set / Edit Emojis",
             emoji="✨",
@@ -824,11 +833,17 @@ class AutoReactorView(discord.ui.View):
             lines = []
             for cid, ems in self._routes.items():
                 marker = "👉 " if cid == self.selected_channel_id else "• "
-                lines.append(f"{marker}<#{cid}> → {' '.join(ems)}")
+                ch_lbl = "🌐 **All Channels**" if cid == 0 else f"<#{cid}>"
+                lines.append(f"{marker}{ch_lbl} → {' '.join(ems)}")
             desc = "\n".join(lines[:20])
         else:
-            desc = "*No auto-reactor channels configured yet. Select a channel below and click **Set / Edit Emojis**.*"
-        sel_txt = f"<#{self.selected_channel_id}>" if self.selected_channel_id else "`None`"
+            desc = "*No auto-reactor channels configured yet. Select a channel (or click **All Channels**) and click **Set / Edit Emojis**.*"
+        if self.selected_channel_id == 0:
+            sel_txt = "🌐 **All Channels**"
+        elif self.selected_channel_id:
+            sel_txt = f"<#{self.selected_channel_id}>"
+        else:
+            sel_txt = "`None`"
         embed = make_embed(
             "⚡  AutoReactor Setup",
             f"Automatically react to every new message in selected channels.\n\n**Selected Channel:** {sel_txt}\n\n{desc}",
@@ -848,14 +863,18 @@ class AutoReactorView(discord.ui.View):
         self.selected_channel_id = int(interaction.data["values"][0])  # type: ignore[index]
         await self.refresh(interaction)
 
+    async def _on_pick_all_channels(self, interaction: discord.Interaction) -> None:
+        self.selected_channel_id = 0
+        await self.refresh(interaction)
+
     async def _on_set_emojis(self, interaction: discord.Interaction) -> None:
-        if not self.selected_channel_id:
+        if self.selected_channel_id is None:
             return
         cur = self._routes.get(self.selected_channel_id, [])
         await interaction.response.send_modal(AutoReactorEmojisModal(self, self.selected_channel_id, cur))
 
     async def _on_remove(self, interaction: discord.Interaction) -> None:
-        if not self.selected_channel_id:
+        if self.selected_channel_id is None:
             return
         await set_autoreactor(self.guild.id, self.selected_channel_id, [])
         await self.cog.reload_autoreact_cache(self.guild.id)
@@ -2194,14 +2213,14 @@ class Community(commands.Cog):
         if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
             return
 
-        # AutoReactor: react to messages in configured channels
+        # AutoReactor: react to messages in configured channels (and server-wide All Channels = 0)
         ar_routes = await self._get_autoreactors(message.guild.id)
-        if message.channel.id in ar_routes:
-            for em in ar_routes[message.channel.id]:
-                try:
-                    await message.add_reaction(em)
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
+        react_emojis = list(dict.fromkeys([*ar_routes.get(0, []), *ar_routes.get(message.channel.id, [])]))
+        for em in react_emojis:
+            try:
+                await message.add_reaction(em)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
 
         # 0. Track message count respecting server-wide and per-giveaway channel settings
         msg_cfg = await self._get_msg_tracking_cfg(message.guild.id)
