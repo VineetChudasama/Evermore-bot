@@ -1351,3 +1351,119 @@ async def get_voice_leaderboard(guild_id: int, day_keys_30: list[str], limit: in
             (guild_id, start_day, limit),
         ) as cursor:
             return [(int(r[0]), float(r[1])) for r in await cursor.fetchall()]
+
+
+async def get_server_stats_summary(guild_id: int, day_keys_30: list[str]) -> dict:
+    """Fetch 1d/7d/30d server-wide message & voice totals, active members, top channels, and 30d series."""
+    start_day = day_keys_30[0]
+    day_7 = set(day_keys_30[-7:])
+    day_1 = day_keys_30[-1]
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT day_str, SUM(msg_count) FROM stats_messages_daily WHERE guild_id = ? AND day_str >= ? GROUP BY day_str",
+            (guild_id, start_day),
+        ) as cursor:
+            msg_day_rows = await cursor.fetchall()
+
+        async with db.execute(
+            "SELECT day_str, SUM(seconds) FROM stats_voice_daily WHERE guild_id = ? AND day_str >= ? GROUP BY day_str",
+            (guild_id, start_day),
+        ) as cursor:
+            vc_day_rows = await cursor.fetchall()
+
+        async with db.execute(
+            "SELECT channel_id, SUM(msg_count) AS total FROM stats_messages_daily WHERE guild_id = ? AND day_str >= ? GROUP BY channel_id ORDER BY total DESC LIMIT 1",
+            (guild_id, start_day),
+        ) as cursor:
+            top_text_row = await cursor.fetchone()
+
+        async with db.execute(
+            "SELECT channel_key, MAX(channel_name), SUM(seconds) AS total FROM stats_voice_daily WHERE guild_id = ? AND day_str >= ? AND is_temp_vc = 0 GROUP BY channel_key ORDER BY total DESC LIMIT 1",
+            (guild_id, start_day),
+        ) as cursor:
+            top_vc_row = await cursor.fetchone()
+
+        async with db.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT user_id FROM stats_messages_daily WHERE guild_id = ? AND day_str >= ?
+                UNION
+                SELECT user_id FROM stats_voice_daily WHERE guild_id = ? AND day_str >= ?
+            )
+            """,
+            (guild_id, start_day, guild_id, start_day),
+        ) as cursor:
+            active_row = await cursor.fetchone()
+
+    msg_by_day: dict[str, int] = {}
+    msg_1d = msg_7d = msg_30d = 0
+    for d_str, cnt in msg_day_rows:
+        c = int(cnt or 0)
+        msg_30d += c
+        if d_str in day_7:
+            msg_7d += c
+        if d_str == day_1:
+            msg_1d += c
+        msg_by_day[d_str] = c
+
+    vc_by_day: dict[str, float] = {}
+    vc_1d = vc_7d = vc_30d = 0.0
+    for d_str, secs in vc_day_rows:
+        s = float(secs or 0.0)
+        vc_30d += s
+        if d_str in day_7:
+            vc_7d += s
+        if d_str == day_1:
+            vc_1d += s
+        vc_by_day[d_str] = s
+
+    return {
+        "msg_1d": msg_1d,
+        "msg_7d": msg_7d,
+        "msg_30d": msg_30d,
+        "msg_series": [msg_by_day.get(d, 0) for d in day_keys_30],
+        "vc_1d_sec": vc_1d,
+        "vc_7d_sec": vc_7d,
+        "vc_30d_sec": vc_30d,
+        "vc_series": [round(vc_by_day.get(d, 0.0) / 3600.0, 3) for d in day_keys_30],
+        "active_members": int(active_row[0]) if active_row else 0,
+        "top_text": (int(top_text_row[0]), int(top_text_row[1])) if top_text_row else None,
+        "top_vc": (str(top_vc_row[0]), str(top_vc_row[1]), float(top_vc_row[2])) if top_vc_row else None,
+    }
+
+
+async def get_stats_top(guild_id: int, day_keys_30: list[str]) -> dict:
+    """Fetch Top 3 message users/channels and Top 3 voice users (incl. temp VC) / regular VCs (excl. temp VC)."""
+    start_day = day_keys_30[0]
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT user_id, SUM(msg_count) AS total FROM stats_messages_daily WHERE guild_id = ? AND day_str >= ? GROUP BY user_id HAVING total > 0 ORDER BY total DESC LIMIT 3",
+            (guild_id, start_day),
+        ) as cursor:
+            top_msg_users = [(int(r[0]), int(r[1])) for r in await cursor.fetchall()]
+
+        async with db.execute(
+            "SELECT channel_id, SUM(msg_count) AS total FROM stats_messages_daily WHERE guild_id = ? AND day_str >= ? GROUP BY channel_id HAVING total > 0 ORDER BY total DESC LIMIT 3",
+            (guild_id, start_day),
+        ) as cursor:
+            top_msg_channels = [(int(r[0]), int(r[1])) for r in await cursor.fetchall()]
+
+        async with db.execute(
+            "SELECT user_id, SUM(seconds) AS total FROM stats_voice_daily WHERE guild_id = ? AND day_str >= ? GROUP BY user_id HAVING total > 0 ORDER BY total DESC LIMIT 3",
+            (guild_id, start_day),
+        ) as cursor:
+            top_vc_users = [(int(r[0]), float(r[1])) for r in await cursor.fetchall()]
+
+        async with db.execute(
+            "SELECT channel_key, MAX(channel_name), SUM(seconds) AS total FROM stats_voice_daily WHERE guild_id = ? AND day_str >= ? AND is_temp_vc = 0 GROUP BY channel_key HAVING total > 0 ORDER BY total DESC LIMIT 3",
+            (guild_id, start_day),
+        ) as cursor:
+            top_vc_channels = [(str(r[0]), str(r[1]), float(r[2])) for r in await cursor.fetchall()]
+
+    return {
+        "top_msg_users": top_msg_users,
+        "top_msg_channels": top_msg_channels,
+        "top_vc_users": top_vc_users,
+        "top_vc_channels": top_vc_channels,
+    }

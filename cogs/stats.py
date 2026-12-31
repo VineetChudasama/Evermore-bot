@@ -13,6 +13,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from PIL import Image, ImageDraw, ImageFont
 from utils.db import (
+    get_server_stats_summary,
+    get_stats_top,
     get_temp_vc,
     get_user_stats_summary,
     get_voice_leaderboard,
@@ -239,9 +241,10 @@ def render_stats_card(
     draw.text((x3 + 26, ty2 + 6), "VOICE", font=f_xs, fill=ACCENT_TEAL)
     v_hrs = _fmt_hours_clean(stats["top_vc"][3]) if stats["top_vc"] else "0 hrs"
     draw.text((x3 + col_w - 26 - draw.textlength(v_hrs, font=f_xs), ty2 + 6), v_hrs, font=f_xs, fill=TEXT_MUTED)
-    draw.text((x3 + 26, ty2 + 24), _truncate_text(draw, f"🔊 {top_vc_name}", f_sm, col_w - 52), font=f_sm, fill=TEXT_PRIMARY)
+    draw.ellipse((x3 + 26, ty2 + 28, x3 + 34, ty2 + 36), fill=ACCENT_TEAL + (255,))
+    draw.text((x3 + 42, ty2 + 24), _truncate_text(draw, top_vc_name, f_sm, col_w - 68), font=f_sm, fill=TEXT_PRIMARY)
 
-    # ── Bottom Row: 30-Day Activity Graph ─────────────────────────────────
+    # ── Bottom Row: 30-Day Activity Line Graph ────────────────────────────
     gx, gy, gw, gh = 30, 406, CANVAS_W - 60, 174
     draw.rounded_rectangle((gx, gy, gx + gw, gy + gh), radius=16, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
     draw.text((gx + 18, gy + 12), "30-Day Activity Trend", font=f_card_h, fill=TEXT_PRIMARY)
@@ -277,11 +280,15 @@ def render_stats_card(
 
     base_y = plot_y0 + plot_h
     if len(m_pts) >= 2:
-        draw.polygon([*m_pts, (m_pts[-1][0], base_y), (m_pts[0][0], base_y)], fill=ACCENT_VIOLET + (45,))
-        draw.line(m_pts, fill=ACCENT_VIOLET + (255,), width=3, joint="curve")
+        draw.line(m_pts, fill=ACCENT_VIOLET + (255,), width=3)
+        for (px, py), val in zip(m_pts, msg_series):
+            if val > 0:
+                draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=ACCENT_VIOLET + (255,))
     if len(v_pts) >= 2:
-        draw.polygon([*v_pts, (v_pts[-1][0], base_y), (v_pts[0][0], base_y)], fill=ACCENT_TEAL + (40,))
-        draw.line(v_pts, fill=ACCENT_TEAL + (255,), width=3, joint="curve")
+        draw.line(v_pts, fill=ACCENT_TEAL + (255,), width=3)
+        for (px, py), val in zip(v_pts, vc_series):
+            if val > 0:
+                draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=ACCENT_TEAL + (255,))
 
     draw.text((plot_x0, base_y + 6), "30d ago", font=f_xs, fill=TEXT_MUTED)
     mid_lbl = "15d ago"
@@ -291,8 +298,258 @@ def render_stats_card(
 
     # Footer
     draw.text((30, CANVAS_H - 30), "Evermore Analytics  •  Last 30 Days (UTC)", font=f_xs, fill=TEXT_MUTED)
-    r_foot = "Temp VCs unified as User's VC"
+    r_foot = "Temp VCs grouped per member"
     draw.text((CANVAS_W - 30 - int(draw.textlength(r_foot, font=f_xs)), CANVAS_H - 30), r_foot, font=f_xs, fill=TEXT_MUTED)
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def render_server_stats_card(
+    *,
+    guild_name: str,
+    member_count: int,
+    icon_bytes: bytes | None,
+    stats: dict,
+    top_text_name: str,
+    top_vc_name: str,
+) -> bytes:
+    """Render an Evermore Server Overview 30-day PNG card with a dual line graph."""
+    img = Image.new("RGBA", (CANVAS_W, CANVAS_H), BG_COLOR + (255,))
+    glow = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow, "RGBA")
+    gdraw.ellipse((-120, -140, 420, 340), fill=(145, 70, 255, 34))
+    gdraw.ellipse((660, 380, 1140, 760), fill=(45, 212, 191, 24))
+    img = Image.alpha_composite(img, glow)
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    draw.rounded_rectangle((8, 8, CANVAS_W - 8, CANVAS_H - 8), radius=22, outline=BORDER_COL + (255,), width=2)
+
+    f_title = _load_font(True, 28)
+    f_sub = _load_font(False, 16)
+    f_card_h = _load_font(True, 17)
+    f_big = _load_font(True, 26)
+    f_med = _load_font(True, 18)
+    f_sm = _load_font(False, 14)
+    f_xs = _load_font(False, 12)
+
+    # Header
+    av_size = 76
+    av_x, av_y = 30, 26
+    draw.ellipse((av_x - 3, av_y - 3, av_x + av_size + 3, av_y + av_size + 3), fill=ACCENT_VIOLET + (255,))
+    if icon_bytes:
+        try:
+            av_im = Image.open(io.BytesIO(icon_bytes)).convert("RGBA").resize((av_size, av_size), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (av_size, av_size), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, av_size, av_size), fill=255)
+            img.paste(av_im, (av_x, av_y), mask)
+        except Exception:
+            draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=CARD_INNER + (255,))
+    else:
+        draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=CARD_INNER + (255,))
+
+    name_x = av_x + av_size + 20
+    draw.text((name_x, 30), _truncate_text(draw, guild_name, f_title, 420), font=f_title, fill=TEXT_PRIMARY)
+    draw.text((name_x, 68), "Server Overview  •  30-Day Analytics", font=f_sub, fill=TEXT_MUTED)
+
+    for idx, (lbl, val, accent) in enumerate((("TOTAL MEMBERS", f"{member_count:,}", ACCENT_VIOLET), ("ACTIVE (30D)", f"{stats['active_members']:,}", ACCENT_TEAL))):
+        px = 580 + idx * 198
+        py, pw, ph = 28, 188, 68
+        draw.rounded_rectangle((px, py, px + pw, py + ph), radius=14, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
+        draw.rounded_rectangle((px + 14, py, px + pw - 14, py + 4), radius=2, fill=accent + (255,))
+        draw.text((px + 14, py + 12), lbl, font=f_xs, fill=TEXT_MUTED)
+        draw.text((px + 14, py + 33), val, font=f_med, fill=TEXT_PRIMARY)
+
+    # KPI Strip
+    kpis = [
+        ("TOTAL MESSAGES (30D)", f"{stats['msg_30d']:,}", ACCENT_VIOLET),
+        ("TOTAL VOICE (30D)", _fmt_hours_clean(stats["vc_30d_sec"]), ACCENT_TEAL),
+        ("ACTIVE MEMBERS (30D)", f"{stats['active_members']:,}", ACCENT_AMBER),
+    ]
+    for i, (k_lbl, k_val, accent) in enumerate(kpis):
+        kx = 30 + i * 318
+        ky, kw, kh = 122, 304, 78
+        draw.rounded_rectangle((kx, ky, kx + kw, ky + kh), radius=16, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
+        draw.rounded_rectangle((kx, ky + 16, kx + 5, ky + kh - 16), radius=3, fill=accent + (255,))
+        draw.text((kx + 18, ky + 13), k_lbl, font=f_xs, fill=TEXT_MUTED)
+        draw.text((kx + 18, ky + 34), k_val, font=f_big, fill=TEXT_PRIMARY)
+
+    # Middle Row
+    row_y, row_h, col_w = 216, 174, 304
+    x1 = 30
+    draw.rounded_rectangle((x1, row_y, x1 + col_w, row_y + row_h), radius=16, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
+    draw.text((x1 + 18, row_y + 14), "Server Messages", font=f_card_h, fill=TEXT_PRIMARY)
+    m30 = max(1, stats["msg_30d"])
+    for idx, (tag, val) in enumerate((("1d", stats["msg_1d"]), ("7d", stats["msg_7d"]), ("30d", stats["msg_30d"]))):
+        by = row_y + 50 + idx * 38
+        draw.rounded_rectangle((x1 + 16, by, x1 + col_w - 16, by + 30), radius=8, fill=CARD_INNER + (255,))
+        if val > 0:
+            draw.rounded_rectangle((x1 + 16, by + 26, x1 + 16 + max(8, int((col_w - 32) * min(1.0, val / m30))), by + 30), radius=2, fill=ACCENT_VIOLET + (200,))
+        draw.text((x1 + 26, by + 6), tag, font=f_sm, fill=TEXT_MUTED)
+        vt = f"{val:,} msgs"
+        draw.text((x1 + col_w - 26 - draw.textlength(vt, font=f_sm), by + 6), vt, font=f_sm, fill=TEXT_PRIMARY)
+
+    x2 = 30 + 318
+    draw.rounded_rectangle((x2, row_y, x2 + col_w, row_y + row_h), radius=16, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
+    draw.text((x2 + 18, row_y + 14), "Server Voice", font=f_card_h, fill=TEXT_PRIMARY)
+    v30 = max(1.0, stats["vc_30d_sec"])
+    for idx, (tag, sec_val) in enumerate((("1d", stats["vc_1d_sec"]), ("7d", stats["vc_7d_sec"]), ("30d", stats["vc_30d_sec"]))):
+        by = row_y + 50 + idx * 38
+        draw.rounded_rectangle((x2 + 16, by, x2 + col_w - 16, by + 30), radius=8, fill=CARD_INNER + (255,))
+        if sec_val > 0:
+            draw.rounded_rectangle((x2 + 16, by + 26, x2 + 16 + max(8, int((col_w - 32) * min(1.0, sec_val / v30))), by + 30), radius=2, fill=ACCENT_TEAL + (200,))
+        draw.text((x2 + 26, by + 6), tag, font=f_sm, fill=TEXT_MUTED)
+        vt = _fmt_hours_clean(sec_val)
+        draw.text((x2 + col_w - 26 - draw.textlength(vt, font=f_sm), by + 6), vt, font=f_sm, fill=TEXT_PRIMARY)
+
+    x3 = 30 + 318 * 2
+    draw.rounded_rectangle((x3, row_y, x3 + col_w, row_y + row_h), radius=16, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
+    draw.text((x3 + 18, row_y + 14), "Top Channels", font=f_card_h, fill=TEXT_PRIMARY)
+
+    ty1 = row_y + 52
+    draw.rounded_rectangle((x3 + 16, ty1, x3 + col_w - 16, ty1 + 48), radius=10, fill=CARD_INNER + (255,))
+    draw.text((x3 + 26, ty1 + 6), "TEXT", font=f_xs, fill=ACCENT_VIOLET)
+    t_cnt = f"{stats['top_text'][1]:,} msgs" if stats["top_text"] else "0 msgs"
+    draw.text((x3 + col_w - 26 - draw.textlength(t_cnt, font=f_xs), ty1 + 6), t_cnt, font=f_xs, fill=TEXT_MUTED)
+    draw.text((x3 + 26, ty1 + 24), _truncate_text(draw, f"# {top_text_name}", f_sm, col_w - 52), font=f_sm, fill=TEXT_PRIMARY)
+
+    ty2 = row_y + 110
+    draw.rounded_rectangle((x3 + 16, ty2, x3 + col_w - 16, ty2 + 48), radius=10, fill=CARD_INNER + (255,))
+    draw.text((x3 + 26, ty2 + 6), "VOICE (PERMANENT)", font=f_xs, fill=ACCENT_TEAL)
+    v_hrs = _fmt_hours_clean(stats["top_vc"][2]) if stats["top_vc"] else "0 hrs"
+    draw.text((x3 + col_w - 26 - draw.textlength(v_hrs, font=f_xs), ty2 + 6), v_hrs, font=f_xs, fill=TEXT_MUTED)
+    draw.ellipse((x3 + 26, ty2 + 28, x3 + 34, ty2 + 36), fill=ACCENT_TEAL + (255,))
+    draw.text((x3 + 42, ty2 + 24), _truncate_text(draw, top_vc_name, f_sm, col_w - 68), font=f_sm, fill=TEXT_PRIMARY)
+
+    # Line Graph
+    gx, gy, gw, gh = 30, 406, CANVAS_W - 60, 174
+    draw.rounded_rectangle((gx, gy, gx + gw, gy + gh), radius=16, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
+    draw.text((gx + 18, gy + 12), "Server 30-Day Activity Trend", font=f_card_h, fill=TEXT_PRIMARY)
+    draw.ellipse((gx + gw - 190, gy + 17, gx + gw - 180, gy + 27), fill=ACCENT_VIOLET + (255,))
+    draw.text((gx + gw - 174, gy + 14), "Messages", font=f_xs, fill=TEXT_MUTED)
+    draw.ellipse((gx + gw - 92, gy + 17, gx + gw - 82, gy + 27), fill=ACCENT_TEAL + (255,))
+    draw.text((gx + gw - 76, gy + 14), "Voice", font=f_xs, fill=TEXT_MUTED)
+
+    plot_x0, plot_y0 = gx + 24, gy + 44
+    plot_w, plot_h = gw - 48, gh - 72
+    for frac in (0.0, 0.5, 1.0):
+        ly = int(plot_y0 + plot_h * (1.0 - frac))
+        draw.line((plot_x0, ly, plot_x0 + plot_w, ly), fill=(44, 39, 72, 255), width=1)
+
+    msg_series = stats["msg_series"]
+    vc_series = stats["vc_series"]
+    max_m = max(1, max(msg_series))
+    max_v = max(0.1, max(vc_series))
+    n_pts = len(msg_series)
+
+    m_pts = [(int(plot_x0 + (i / max(1, n_pts - 1)) * plot_w), int(plot_y0 + plot_h - (min(1.0, float(v) / max_m) * (plot_h - 6)))) for i, v in enumerate(msg_series)]
+    v_pts = [(int(plot_x0 + (i / max(1, n_pts - 1)) * plot_w), int(plot_y0 + plot_h - (min(1.0, float(v) / max_v) * (plot_h - 6)))) for i, v in enumerate(vc_series)]
+
+    base_y = plot_y0 + plot_h
+    if len(m_pts) >= 2:
+        draw.line(m_pts, fill=ACCENT_VIOLET + (255,), width=3)
+        for (px, py), val in zip(m_pts, msg_series):
+            if val > 0:
+                draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=ACCENT_VIOLET + (255,))
+    if len(v_pts) >= 2:
+        draw.line(v_pts, fill=ACCENT_TEAL + (255,), width=3)
+        for (px, py), val in zip(v_pts, vc_series):
+            if val > 0:
+                draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=ACCENT_TEAL + (255,))
+
+    draw.text((plot_x0, base_y + 6), "30d ago", font=f_xs, fill=TEXT_MUTED)
+    mid_lbl = "15d ago"
+    draw.text((plot_x0 + plot_w // 2 - int(draw.textlength(mid_lbl, font=f_xs) // 2), base_y + 6), mid_lbl, font=f_xs, fill=TEXT_MUTED)
+    today_lbl = "Today"
+    draw.text((plot_x0 + plot_w - int(draw.textlength(today_lbl, font=f_xs)), base_y + 6), today_lbl, font=f_xs, fill=TEXT_MUTED)
+
+    draw.text((30, CANVAS_H - 30), "Evermore Analytics  •  Last 30 Days (UTC)", font=f_xs, fill=TEXT_MUTED)
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def render_stats_top_card(
+    *,
+    guild_name: str,
+    icon_bytes: bytes | None,
+    msg_users: list[tuple[str, str]],
+    msg_channels: list[tuple[str, str]],
+    vc_users: list[tuple[str, str]],
+    vc_channels: list[tuple[str, str]],
+) -> bytes:
+    """Render a distinct Evermore Top Statistics (Top 3 Members & Channels) PNG card."""
+    W, H = 980, 600
+    img = Image.new("RGBA", (W, H), BG_COLOR + (255,))
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow, "RGBA")
+    gdraw.ellipse((-100, -100, 380, 320), fill=(145, 70, 255, 32))
+    gdraw.ellipse((620, 340, 1080, 680), fill=(45, 212, 191, 24))
+    img = Image.alpha_composite(img, glow)
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    draw.rounded_rectangle((8, 8, W - 8, H - 8), radius=22, outline=BORDER_COL + (255,), width=2)
+
+    f_title = _load_font(True, 26)
+    f_sub = _load_font(False, 15)
+    f_sec = _load_font(True, 18)
+    f_row = _load_font(False, 16)
+    f_val = _load_font(True, 15)
+    f_xs = _load_font(False, 12)
+
+    # Header
+    av_size = 64
+    av_x, av_y = 30, 24
+    draw.ellipse((av_x - 3, av_y - 3, av_x + av_size + 3, av_y + av_size + 3), fill=ACCENT_VIOLET + (255,))
+    if icon_bytes:
+        try:
+            av_im = Image.open(io.BytesIO(icon_bytes)).convert("RGBA").resize((av_size, av_size), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (av_size, av_size), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, av_size, av_size), fill=255)
+            img.paste(av_im, (av_x, av_y), mask)
+        except Exception:
+            draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=CARD_INNER + (255,))
+    else:
+        draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=CARD_INNER + (255,))
+
+    draw.text((112, 26), _truncate_text(draw, guild_name, f_title, 540), font=f_title, fill=TEXT_PRIMARY)
+    draw.text((112, 60), "Top Statistics  •  Last 30 Days", font=f_sub, fill=TEXT_MUTED)
+
+    def _draw_top_panel(x: int, y: int, w: int, h: int, title: str, accent: tuple[int, int, int], items: list[tuple[str, str]]) -> None:
+        draw.rounded_rectangle((x, y, x + w, y + h), radius=16, fill=CARD_BG + (255,), outline=BORDER_COL + (255,), width=1)
+        draw.rounded_rectangle((x + 16, y, x + w - 16, y + 4), radius=2, fill=accent + (255,))
+        draw.text((x + 18, y + 14), title, font=f_sec, fill=TEXT_PRIMARY)
+        rank_colors = [(245, 158, 11), (180, 190, 210), (205, 127, 50)]
+        for i in range(3):
+            ry = y + 52 + i * 50
+            draw.rounded_rectangle((x + 16, ry, x + w - 16, ry + 42), radius=10, fill=CARD_INNER + (255,))
+            # Rank badge
+            r_col = rank_colors[i]
+            draw.rounded_rectangle((x + 24, ry + 8, x + 52, ry + 34), radius=7, fill=r_col + (45,), outline=r_col + (180,), width=1)
+            r_txt = str(i + 1)
+            rw = draw.textlength(r_txt, font=f_val)
+            draw.text((x + 38 - rw / 2, ry + 11), r_txt, font=f_val, fill=r_col)
+
+            if i < len(items):
+                name_str, val_str = items[i]
+            else:
+                name_str, val_str = "No data yet", "-"
+            vw = draw.textlength(val_str, font=f_val)
+            pill_w = max(56, int(vw + 20))
+            draw.rounded_rectangle((x + w - 24 - pill_w, ry + 7, x + w - 24, ry + 35), radius=8, fill=(20, 17, 36, 255))
+            draw.text((x + w - 24 - pill_w + (pill_w - vw) / 2, ry + 11), val_str, font=f_val, fill=accent)
+            draw.text((x + 64, ry + 11), _truncate_text(draw, name_str, f_row, w - pill_w - 100), font=f_row, fill=TEXT_PRIMARY)
+
+    col_w, pan_h = 450, 212
+    _draw_top_panel(30, 112, col_w, pan_h, "Top Members  •  Messages", ACCENT_VIOLET, msg_users)
+    _draw_top_panel(500, 112, col_w, pan_h, "Top Channels  •  Messages", ACCENT_VIOLET, msg_channels)
+    _draw_top_panel(30, 344, col_w, pan_h, "Top Members  •  Voice (incl. Temp VC)", ACCENT_TEAL, vc_users)
+    _draw_top_panel(500, 344, col_w, pan_h, "Top Voice Channels", ACCENT_TEAL, vc_channels)
+
+    draw.text((30, H - 30), "Evermore Analytics  •  Last 30 Days (UTC)", font=f_xs, fill=TEXT_MUTED)
+    r_foot = "Member Voice includes Temp VCs"
+    draw.text((W - 30 - int(draw.textlength(r_foot, font=f_xs)), H - 30), r_foot, font=f_xs, fill=TEXT_MUTED)
 
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format="PNG", optimize=True)
@@ -431,7 +688,7 @@ class Stats(commands.Cog):
         if stats["top_vc"]:
             c_key, c_name, is_temp, _ = stats["top_vc"]
             if is_temp or c_key == "temp_vc":
-                top_vc_name = "User's VC"
+                top_vc_name = f"{target.display_name}'s VC"
             else:
                 vc_obj = guild.get_channel(int(c_key)) if c_key.isdigit() else None
                 top_vc_name = vc_obj.name if vc_obj else c_name
@@ -507,6 +764,113 @@ class Stats(commands.Cog):
         if not ctx.guild:
             return
         await ctx.reply(embed=await self._build_vc_lb_embed(ctx.guild), mention_author=False)
+
+    async def _fetch_guild_icon(self, guild: discord.Guild) -> bytes | None:
+        if not guild.icon:
+            return None
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
+                async with session.get(guild.icon.with_size(256).url) as resp:
+                    if resp.status == 200:
+                        return await resp.read()
+        except Exception:
+            pass
+        return None
+
+    async def _generate_server_stats_file(self, guild: discord.Guild) -> discord.File:
+        await self._flush_all_sessions(keep_active=True)
+        stats = await get_server_stats_summary(guild.id, _day_keys_30())
+        if stats["top_text"]:
+            ch = guild.get_channel(stats["top_text"][0])
+            top_text_name = ch.name if ch else f"channel-{stats['top_text'][0]}"
+        else:
+            top_text_name = "None yet"
+
+        if stats["top_vc"]:
+            c_key, c_name, _ = stats["top_vc"]
+            vc_obj = guild.get_channel(int(c_key)) if c_key.isdigit() else None
+            top_vc_name = vc_obj.name if vc_obj else c_name
+        else:
+            top_vc_name = "None yet"
+
+        icon_bytes = await self._fetch_guild_icon(guild)
+        png = await asyncio.to_thread(
+            render_server_stats_card,
+            guild_name=guild.name,
+            member_count=guild.member_count or len(guild.members),
+            icon_bytes=icon_bytes,
+            stats=stats,
+            top_text_name=top_text_name,
+            top_vc_name=top_vc_name,
+        )
+        return discord.File(io.BytesIO(png), filename="evermore_server_stats.png")
+
+    @app_commands.command(name="serverstats", description="View the server's 30-day message & voice activity card.")
+    @app_commands.guild_only()
+    async def serverstats(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.defer()
+        await interaction.followup.send(file=await self._generate_server_stats_file(interaction.guild))
+
+    @commands.command(name="serverstats", aliases=["sstats"])
+    @commands.guild_only()
+    async def prefix_serverstats(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        async with ctx.typing():
+            file = await self._generate_server_stats_file(ctx.guild)
+        await ctx.reply(file=file, mention_author=False)
+
+    async def _generate_stats_top_file(self, guild: discord.Guild) -> discord.File:
+        await self._flush_all_sessions(keep_active=True)
+        data = await get_stats_top(guild.id, _day_keys_30())
+
+        def _uname(uid: int) -> str:
+            m = guild.get_member(uid)
+            return m.display_name if m else f"User {uid}"
+
+        def _cname(cid: int) -> str:
+            ch = guild.get_channel(cid)
+            return f"#{ch.name}" if ch else f"#channel-{cid}"
+
+        def _vname(c_key: str, fallback: str) -> str:
+            vc = guild.get_channel(int(c_key)) if c_key.isdigit() else None
+            return vc.name if vc else fallback
+
+        msg_users = [(_uname(uid), f"{cnt:,}") for uid, cnt in data["top_msg_users"]]
+        msg_channels = [(_cname(cid), f"{cnt:,}") for cid, cnt in data["top_msg_channels"]]
+        vc_users = [(_uname(uid), _fmt_hours_clean(secs)) for uid, secs in data["top_vc_users"]]
+        vc_channels = [(_vname(ck, cn), _fmt_hours_clean(secs)) for ck, cn, secs in data["top_vc_channels"]]
+
+        icon_bytes = await self._fetch_guild_icon(guild)
+        png = await asyncio.to_thread(
+            render_stats_top_card,
+            guild_name=guild.name,
+            icon_bytes=icon_bytes,
+            msg_users=msg_users,
+            msg_channels=msg_channels,
+            vc_users=vc_users,
+            vc_channels=vc_channels,
+        )
+        return discord.File(io.BytesIO(png), filename="evermore_stats_top.png")
+
+    @app_commands.command(name="statstop", description="View Top 3 members and channels for messages & voice (30d).")
+    @app_commands.guild_only()
+    async def statstop(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            return
+        await interaction.response.defer()
+        await interaction.followup.send(file=await self._generate_stats_top_file(interaction.guild))
+
+    @commands.command(name="statstop", aliases=["topstats", "stats_top"])
+    @commands.guild_only()
+    async def prefix_statstop(self, ctx: commands.Context) -> None:
+        if not ctx.guild:
+            return
+        async with ctx.typing():
+            file = await self._generate_stats_top_file(ctx.guild)
+        await ctx.reply(file=file, mention_author=False)
 
 
 async def setup(bot: commands.Bot) -> None:
