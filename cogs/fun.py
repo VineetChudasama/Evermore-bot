@@ -19,38 +19,388 @@ TTT_TIMEOUT = 30
 C4_TIMEOUT = 60
 DUEL_ACCEPT_TIMEOUT = 20
 
-# (otakugifs_endpoint, emoji, target_template, solo_template)
-ACTION_META: dict[str, tuple[str, str, str, str]] = {
-    "hug": ("hug", "🫂", "{author} gave {target} a warm hug!", "{author} needs a hug!"),
-    "slap": ("slap", "👋", "{author} slapped {target}!", "{author} slapped the air!"),
-    "pat": ("pat", "🤍", "{author} gently patted {target}!", "{author} patted themselves!"),
-    "kiss": ("kiss", "💋", "{author} kissed {target}!", "{author} blew a kiss!"),
-    "cuddle": ("cuddle", "🥰", "{author} cuddled {target}!", "{author} wants cuddles!"),
-    "poke": ("poke", "👉", "{author} poked {target}!", "{author} poked around!"),
-    "bonk": ("smack", "🔨", "{author} bonked {target}!", "{author} bonked themselves!"),
-    "bite": ("bite", "😬", "{author} bit {target}!", "{author} is feeling bitey!"),
-    "highfive": ("cheers", "🙌", "{author} high-fived {target}!", "{author} wants a high five!"),
-    "wave": ("wave", "👋", "{author} waved at {target}!", "{author} waved hello!"),
-    "wink": ("wink", "😉", "{author} winked at {target}!", "{author} winked!"),
-    "dance": ("dance", "💃", "{author} danced with {target}!", "{author} is dancing!"),
-    "cry": ("cry", "😢", "{author} cried because of {target}...", "{author} is crying..."),
-    "laugh": ("laugh", "😂", "{author} laughed at {target}!", "{author} is laughing!"),
-    "blush": ("blush", "😳", "{author} blushed because of {target}!", "{author} is blushing!"),
-    "smile": ("smile", "😊", "{author} smiled at {target}!", "{author} smiled!"),
-    "smug": ("smug", "😏", "{author} looked smugly at {target}!", "{author} is feeling smug!"),
-    "tickle": ("tickle", "🤭", "{author} tickled {target}!", "{author} is feeling ticklish!"),
-    "punch": ("punch", "👊", "{author} punched {target}!", "{author} threw a punch!"),
-    "lick": ("lick", "😛", "{author} licked {target}!", "{author} licked the air!"),
-    "facepalm": ("facepalm", "🤦", "{author} facepalmed at {target}!", "{author} facepalmed!"),
-    "shrug": ("shrug", "🤷", "{author} shrugged at {target}!", "{author} shrugged!"),
-    "sleep": ("sleep", "😴", "{author} fell asleep on {target}!", "{author} is sleepy..."),
-    "angry": ("mad", "😡", "{author} is angry at {target}!", "{author} is furious!"),
-    "happy": ("happy", "🥳", "{author} is happy with {target}!", "{author} is super happy!"),
-    "stare": ("stare", "👀", "{author} stared at {target}...", "{author} is staring..."),
-    "thumbsup": ("thumbsup", "👍", "{author} gave {target} a thumbs up!", "{author} gave a thumbs up!"),
-    "handhold": ("handhold", "🤝", "{author} held {target}'s hand!", "{author} wants to hold hands!"),
-    "pinch": ("pinch", "🤏", "{author} pinched {target}!", "{author} pinched the air!"),
-    "nuzzle": ("nuzzle", "💞", "{author} nuzzled {target}!", "{author} wants nuzzles!"),
+# (otakugifs_endpoint, emoji, target_templates, solo_templates)
+ACTION_META: dict[str, tuple[str, str, tuple[str, ...], tuple[str, ...]]] = {
+    "hug": (
+        "hug",
+        "🫂",
+        (
+            "{author} wrapped {target} in a certified 5-star bear hug!",
+            "{author} squeezed {target} like a stress ball!",
+            "{author} ambushed {target} with a warm hug — no escape!",
+            "Free serotonin delivery! {author} hugged {target}!",
+        ),
+        (
+            "{author} is accepting hug applications — apply below!",
+            "{author} hugged themselves because self-love is undefeated.",
+            "Somebody get {author} a blanket and a hug ASAP!",
+        ),
+    ),
+    "slap": (
+        "slap",
+        "👋",
+        (
+            "{author} slapped {target} straight into next week!",
+            "{author} delivered a crisp, high-definition slap to {target}!",
+            "Emotional damage? No, {author} just slapped {target}!",
+            "{author} hit {target} with the legendary slap of reality!",
+        ),
+        (
+            "{author} slapped the air — invisible opps didn't stand a chance!",
+            "{author} is swinging at ghosts right now...",
+            "{author} slapped themselves to make sure they're awake!",
+        ),
+    ),
+    "pat": (
+        "pat",
+        "🤍",
+        (
+            "{author} gave {target} the gentlest headpat in the server!",
+            "Good vibes only — {author} patted {target}!",
+            "{author} headpatted {target}! Peak wholesomeness achieved.",
+        ),
+        (
+            "{author} patted themselves on the back. Deserved!",
+            "{author} is waiting patiently for headpats...",
+        ),
+    ),
+    "kiss": (
+        "kiss",
+        "💋",
+        (
+            "{author} just kissed {target}! Chat, are we witnessing something?!",
+            "Smooth move! {author} planted a kiss on {target}!",
+            "{author} kissed {target} — somebody queue the romantic soundtrack!",
+        ),
+        (
+            "{author} blew a kiss to the whole chat!",
+            "{author} is sending main-character energy kisses!",
+        ),
+    ),
+    "cuddle": (
+        "cuddle",
+        "🥰",
+        (
+            "{author} claimed {target} as their official cuddle buddy!",
+            "{author} snuggled right up to {target} — maximum cozy!",
+            "Zero personal space left: {author} cuddled {target}!",
+        ),
+        (
+            "{author} is curled up like a burrito waiting for cuddles!",
+            "{author} needs emergency cuddles right now!",
+        ),
+    ),
+    "poke": (
+        "poke",
+        "👉",
+        (
+            "{author} poked {target}! Hey, wake up!",
+            "*boop!* {author} poked {target} just to annoy them!",
+            "{author} is relentlessly poking {target}!",
+        ),
+        (
+            "{author} poked the void... the void poked back.",
+            "{author} is bored and poking everything in sight!",
+        ),
+    ),
+    "bonk": (
+        "smack",
+        "🔨",
+        (
+            "BONK! {author} sent {target} straight to timeout!",
+            "{author} bonked {target} with the anti-nonsense hammer!",
+            "{author} delivered a tactical bonk to {target}!",
+        ),
+        (
+            "{author} bonked themselves. Braincell rebooting...",
+            "{author} is walking around with a bonk hammer — watch out!",
+        ),
+    ),
+    "bite": (
+        "bite",
+        "😬",
+        (
+            "CHOMP! {author} bit {target} — someone get a bandage!",
+            "{author} decided {target} looked like a snack and bit them!",
+            "Feral mode activated: {author} bit {target}!",
+        ),
+        (
+            "{author} is feeling feral and ready to bite!",
+            "{author} bit their own tongue... ouch.",
+        ),
+    ),
+    "highfive": (
+        "cheers",
+        "🙌",
+        (
+            "CLEAN! {author} and {target} just hit an iconic high-five!",
+            "{author} high-fived {target} — pure synergy!",
+            "Boom! {author} & {target} locked in a legendary high-five!",
+        ),
+        (
+            "{author} left their hand hanging... somebody high-five them!",
+            "{author} high-fived themselves. Still counts!",
+        ),
+    ),
+    "wave": (
+        "wave",
+        "👋",
+        (
+            "{author} waved enthusiastically at {target}!",
+            "Hey bestie! {author} is waving at {target}!",
+            "{author} spotted {target} and waved like a golden retriever!",
+        ),
+        (
+            "{author} waved hello to everyone in the chat!",
+            "{author} is waving dramatically at nobody in particular!",
+        ),
+    ),
+    "wink": (
+        "wink",
+        "😉",
+        (
+            "{author} threw a dangerously smooth wink at {target}!",
+            "Wink check! {author} just winked at {target}!",
+            "{author} winked at {target} — rizz level: questionable.",
+        ),
+        (
+            "{author} winked at the camera like they're in a sitcom!",
+            "{author} tried to wink and accidentally blinked both eyes.",
+        ),
+    ),
+    "dance": (
+        "dance",
+        "💃",
+        (
+            "{author} dragged {target} onto the dance floor — no excuses!",
+            "{author} and {target} are hitting absolute emotes right now!",
+            "Vibe check passed! {author} is dancing with {target}!",
+        ),
+        (
+            "{author} busted out their cleanest moves!",
+            "Nobody asked, yet {author} is vibing and dancing anyway!",
+        ),
+    ),
+    "cry": (
+        "cry",
+        "😢",
+        (
+            "{author} is crying rivers because of {target} — apologize right now!",
+            "Look what you did, {target}! {author} is in tears!",
+            "{author} is sobbing dramatically at {target}!",
+        ),
+        (
+            "{author} is crying in the club right now...",
+            "Tissue check! {author} is shedding real tears!",
+        ),
+    ),
+    "laugh": (
+        "laugh",
+        "😂",
+        (
+            "{author} is losing it laughing at {target}!",
+            "{author} couldn't hold it together and laughed at {target}!",
+            "RIP {target}, {author} is laughing way too hard!",
+        ),
+        (
+            "{author} is laughing like they just heard the funniest joke alive!",
+            "{author} is giggling at their own thoughts again!",
+        ),
+    ),
+    "blush": (
+        "blush",
+        "😳",
+        (
+            "Ayo?! {author} is blushing hard because of {target}!",
+            "{target} said ONE thing and {author} turned into a tomato!",
+            "{author} is trying to hide their blush from {target}!",
+        ),
+        (
+            "{author} is blushing like an anime protagonist!",
+            "{author} suddenly turned bright red — what happened?!",
+        ),
+    ),
+    "smile": (
+        "smile",
+        "😊",
+        (
+            "{author} hit {target} with a genuine, wholesome smile!",
+            "{author} smiled at {target} — instant mood booster!",
+        ),
+        (
+            "{author} is beaming with pure good vibes!",
+            "{author} smiled for no reason at all!",
+        ),
+    ),
+    "smug": (
+        "smug",
+        "😏",
+        (
+            "{author} hit {target} with the most insufferably smug look!",
+            "\"Told you so\" — {author} looking smugly at {target}!",
+        ),
+        (
+            "{author} knows something we don't... look at that smug face!",
+            "{author} is radiating 100% pure smug energy!",
+        ),
+    ),
+    "tickle": (
+        "tickle",
+        "🤭",
+        (
+            "Mercy! {author} launched a full tickle attack on {target}!",
+            "{author} is tickling {target} until they tap out!",
+        ),
+        (
+            "{author} is looking for their next tickle victim!",
+            "{author} is feeling extra mischievous today!",
+        ),
+    ),
+    "punch": (
+        "punch",
+        "👊",
+        (
+            "K.O.! {author} just clocked {target} with a haymaker!",
+            "{author} sent {target} flying with a solid punch!",
+            "One-Punch energy! {author} punched {target}!",
+        ),
+        (
+            "{author} is shadowboxing in the middle of chat!",
+            "{author} punched the air — someone calm them down!",
+        ),
+    ),
+    "lick": (
+        "lick",
+        "😛",
+        (
+            "Excuse me?! {author} just licked {target}!",
+            "{author} claimed {target} by licking them... bold strategy!",
+        ),
+        (
+            "{author} is acting suspiciously weird right now...",
+            "{author} licked the air for reasons unknown.",
+        ),
+    ),
+    "facepalm": (
+        "facepalm",
+        "🤦",
+        (
+            "{author} facepalmed so hard at {target} it echoed!",
+            "Congratulations {target}, you broke {author}'s last braincell!",
+        ),
+        (
+            "{author} has lost all faith in humanity.",
+            "{author} just witnessed peak stupidity and facepalmed.",
+        ),
+    ),
+    "shrug": (
+        "shrug",
+        "🤷",
+        (
+            "{author} hit {target} with the \"not my problem\" shrug!",
+            "{author} shrugged at {target} — zero accountability!",
+        ),
+        (
+            "\"It is what it is\" — {author} right now.",
+            "{author} has no clue and honestly doesn't care!",
+        ),
+    ),
+    "sleep": (
+        "sleep",
+        "😴",
+        (
+            "{author} used {target} as a human pillow and passed out!",
+            "{author} fell asleep mid-conversation with {target}!",
+        ),
+        (
+            "Battery at 1%: {author} is officially clocking out!",
+            "{author} is snoozing — do not disturb!",
+        ),
+    ),
+    "angry": (
+        "mad",
+        "😡",
+        (
+            "Run, {target}! {author} is steaming mad at you!",
+            "{author} is ready to throw hands with {target}!",
+        ),
+        (
+            "Steam is literally coming out of {author}'s ears!",
+            "{author} woke up and chose rage today!",
+        ),
+    ),
+    "happy": (
+        "happy",
+        "🥳",
+        (
+            "{author} is celebrating big time with {target}!",
+            "Pure joy! {author} is hyped with {target}!",
+        ),
+        (
+            "{author} is bouncing off the walls with happiness!",
+            "Immaculate vibes — {author} is thriving!",
+        ),
+    ),
+    "stare": (
+        "stare",
+        "👀",
+        (
+            "{author} is staring at {target} without blinking...",
+            "{author} is silently judging {target} right now...",
+        ),
+        (
+            "{author} is staring into your soul...",
+            "{author} saw something crazy and can't look away...",
+        ),
+    ),
+    "thumbsup": (
+        "thumbsup",
+        "👍",
+        (
+            "{author} gave {target} the official seal of approval!",
+            "\"Nice one, {target}!\" — {author} approves!",
+        ),
+        (
+            "{author} says: 10/10, no notes!",
+            "{author} gave a crisp thumbs up to the chat!",
+        ),
+    ),
+    "handhold": (
+        "handhold",
+        "🤝",
+        (
+            "Uncensored handholding?! {author} just held {target}'s hand!",
+            "{author} grabbed {target}'s hand — wholesome levels off the chart!",
+        ),
+        (
+            "{author} is looking for someone to hold hands with!",
+            "{author} held their own hand. Stay strong!",
+        ),
+    ),
+    "pinch": (
+        "pinch",
+        "🤏",
+        (
+            "{author} pinched {target}'s cheeks like a proud grandma!",
+            "Ow! {author} gave {target} a sneaky pinch!",
+        ),
+        (
+            "{author} pinched themselves — nope, not dreaming!",
+            "{author} is pinching the air!",
+        ),
+    ),
+    "nuzzle": (
+        "nuzzle",
+        "💞",
+        (
+            "{author} nuzzled right up to {target} — adorable!",
+            "Soft hours open: {author} nuzzled {target}!",
+        ),
+        (
+            "{author} is in full cozy nuzzle mode!",
+            "{author} wants nuzzles ASAP!",
+        ),
+    ),
 }
 NEKOS_LIFE_ENDPOINTS = {"hug", "slap", "pat", "kiss", "cuddle", "poke", "tickle"}
 
@@ -771,7 +1121,7 @@ class Fun(commands.Cog):
         if is_inter:
             await source.response.defer()
 
-        endpoint, emoji, with_target_tpl, solo_tpl = meta
+        endpoint, emoji, with_target_tpls, solo_tpls = meta
         gif_url, anime_name = await _fetch_action_gif(endpoint)
         if not gif_url:
             err = "Couldn't fetch a GIF right now. Please try again in a moment!"
@@ -782,9 +1132,9 @@ class Fun(commands.Cog):
             return
 
         if target and target.id != author.id:
-            line = with_target_tpl.format(author=f"**{author.mention}**", target=f"**{target.mention}**")
+            line = random.choice(with_target_tpls).format(author=f"**{author.mention}**", target=f"**{target.mention}**")
         else:
-            line = solo_tpl.format(author=f"**{author.mention}**")
+            line = random.choice(solo_tpls).format(author=f"**{author.mention}**")
 
         embed = discord.Embed(
             description=f"{emoji} {line}",
