@@ -8,6 +8,7 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs.chat import generate_custom_ai
 from utils.game_boards import render_c4_board, render_ship_card, render_ttt_board
 from utils.helpers import make_embed
 
@@ -446,6 +447,43 @@ def _deadline_tag(seconds: int) -> str:
 # ---------------------------------------------------------------------------
 # Rock-Paper-Scissors
 # ---------------------------------------------------------------------------
+
+async def _generate_action_caption(
+    action: str,
+    author_mention: str,
+    target_mention: str | None,
+) -> str | None:
+    """Generate a fresh, funny one-line Discord action caption via AI (with fast timeout)."""
+    sys_prompt = (
+        "You write ONE short, funny, witty, catchy one-line Discord action caption (max 18 words). "
+        "Keep it playful and SFW. You MUST include the exact mention token(s) provided (e.g. <@123>). "
+        "Output ONLY the single sentence — no quotes, no markdown headings, no hashtags."
+    )
+    if target_mention:
+        usr_prompt = (
+            f"Action: {action}. Actor: {author_mention}. Target: {target_mention}. "
+            f"Write a brand-new funny one-liner for {author_mention} doing '{action}' to {target_mention}."
+        )
+    else:
+        usr_prompt = (
+            f"Action: {action}. Actor: {author_mention}. "
+            f"Write a brand-new funny solo one-liner for {author_mention} doing '{action}'."
+        )
+    try:
+        raw = await asyncio.wait_for(generate_custom_ai(sys_prompt, usr_prompt), timeout=4.0)
+    except Exception:
+        return None
+    if not raw:
+        return None
+    text = " ".join(raw.strip().strip('"').strip("'").splitlines()).strip()
+    if not text or len(text) > 220:
+        return None
+    if author_mention not in text:
+        return None
+    if target_mention and target_mention not in text:
+        return None
+    return text
+
 
 class RPSGameView(discord.ui.View):
     """Competitive Rock-Paper-Scissors (PvP with secret picks, or vs Evermore)."""
@@ -1122,7 +1160,11 @@ class Fun(commands.Cog):
             await source.response.defer()
 
         endpoint, emoji, with_target_tpls, solo_tpls = meta
-        gif_url, anime_name = await _fetch_action_gif(endpoint)
+        target_mention = target.mention if (target and target.id != author.id) else None
+        (gif_url, anime_name), ai_line = await asyncio.gather(
+            _fetch_action_gif(endpoint),
+            _generate_action_caption(key, author.mention, target_mention),
+        )
         if not gif_url:
             err = "Couldn't fetch a GIF right now. Please try again in a moment!"
             if is_inter:
@@ -1131,8 +1173,10 @@ class Fun(commands.Cog):
                 await source.reply(err, delete_after=6, mention_author=False)
             return
 
-        if target and target.id != author.id:
-            line = random.choice(with_target_tpls).format(author=f"**{author.mention}**", target=f"**{target.mention}**")
+        if ai_line:
+            line = ai_line
+        elif target_mention:
+            line = random.choice(with_target_tpls).format(author=f"**{author.mention}**", target=f"**{target_mention}**")
         else:
             line = random.choice(solo_tpls).format(author=f"**{author.mention}**")
 
