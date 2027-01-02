@@ -4,6 +4,7 @@ import asyncio
 from datetime import timedelta
 import random
 import time
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -17,6 +18,71 @@ RPS_TIMEOUT = 25
 TTT_TIMEOUT = 30
 C4_TIMEOUT = 60
 DUEL_ACCEPT_TIMEOUT = 20
+
+# (endpoint, emoji, target_template, solo_template)
+ACTION_META: dict[str, tuple[str, str, str, str]] = {
+    "hug": ("hug", "🫂", "{author} gave {target} a warm hug!", "{author} needs a hug!"),
+    "slap": ("slap", "👋", "{author} slapped {target}!", "{author} slapped the air!"),
+    "pat": ("pat", "🤍", "{author} gently patted {target}!", "{author} patted themselves!"),
+    "kiss": ("kiss", "💋", "{author} kissed {target}!", "{author} blew a kiss!"),
+    "cuddle": ("cuddle", "🥰", "{author} cuddled {target}!", "{author} wants cuddles!"),
+    "poke": ("poke", "👉", "{author} poked {target}!", "{author} poked around!"),
+    "bonk": ("bonk", "🔨", "{author} bonked {target}!", "{author} bonked themselves!"),
+    "bite": ("bite", "😬", "{author} bit {target}!", "{author} is feeling bitey!"),
+    "highfive": ("highfive", "🙌", "{author} high-fived {target}!", "{author} wants a high five!"),
+    "wave": ("wave", "👋", "{author} waved at {target}!", "{author} waved hello!"),
+    "wink": ("wink", "😉", "{author} winked at {target}!", "{author} winked!"),
+    "dance": ("dance", "💃", "{author} danced with {target}!", "{author} is dancing!"),
+    "cry": ("cry", "😢", "{author} cried because of {target}...", "{author} is crying..."),
+    "laugh": ("laugh", "😂", "{author} laughed at {target}!", "{author} is laughing!"),
+    "blush": ("blush", "😳", "{author} blushed because of {target}!", "{author} is blushing!"),
+    "smile": ("smile", "😊", "{author} smiled at {target}!", "{author} smiled!"),
+    "smug": ("smug", "😏", "{author} looked smugly at {target}!", "{author} is feeling smug!"),
+    "tickle": ("tickle", "🤭", "{author} tickled {target}!", "{author} is feeling ticklish!"),
+    "yeet": ("yeet", "🚀", "{author} yeeted {target} into orbit!", "{author} yeeted away!"),
+    "punch": ("punch", "👊", "{author} punched {target}!", "{author} threw a punch!"),
+    "lick": ("lick", "😛", "{author} licked {target}!", "{author} licked the air!"),
+    "facepalm": ("facepalm", "🤦", "{author} facepalmed at {target}!", "{author} facepalmed!"),
+    "shrug": ("shrug", "🤷", "{author} shrugged at {target}!", "{author} shrugged!"),
+    "sleep": ("sleep", "😴", "{author} fell asleep on {target}!", "{author} is sleepy..."),
+    "angry": ("angry", "😡", "{author} is angry at {target}!", "{author} is furious!"),
+    "happy": ("happy", "🥳", "{author} is happy with {target}!", "{author} is super happy!"),
+    "stare": ("stare", "👀", "{author} stared at {target}...", "{author} is staring..."),
+    "thumbsup": ("thumbsup", "👍", "{author} gave {target} a thumbs up!", "{author} gave a thumbs up!"),
+    "handhold": ("handhold", "🤝", "{author} held {target}'s hand!", "{author} wants to hold hands!"),
+    "shoot": ("shoot", "🔫", "{author} shot {target}!", "{author} fired a shot!"),
+}
+WAIFU_PICS_ENDPOINTS = {
+    "hug", "slap", "pat", "kiss", "cuddle", "poke", "bonk", "bite",
+    "highfive", "wave", "wink", "dance", "cry", "blush", "smile",
+    "smug", "yeet", "lick", "happy", "handhold",
+}
+
+
+async def _fetch_action_gif(endpoint: str) -> tuple[str | None, str | None]:
+    """Fetch a random GIF URL (and optional anime name) from nekos.best with waifu.pics fallback."""
+    headers = {"User-Agent": "EvermoreBot/1.0"}
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+        try:
+            async with session.get(f"https://nekos.best/api/v2/{endpoint}") as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    results = data.get("results") or []
+                    if results and results[0].get("url"):
+                        return str(results[0]["url"]), results[0].get("anime_name")
+        except Exception:
+            pass
+        if endpoint in WAIFU_PICS_ENDPOINTS:
+            try:
+                async with session.get(f"https://api.waifu.pics/sfw/{endpoint}") as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if data.get("url"):
+                            return str(data["url"]), None
+            except Exception:
+                pass
+    return None, None
 
 
 def _deadline_tag(seconds: int) -> str:
@@ -650,6 +716,112 @@ class Fun(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._action_cmds: list[str] = []
+
+    async def cog_load(self) -> None:
+        for act_name in ACTION_META:
+            if self.bot.get_command(act_name):
+                continue
+
+            async def _shortcut(
+                ctx: commands.Context,
+                target: discord.Member | None = None,
+                *,
+                _act: str = act_name,
+            ) -> None:
+                await self._send_action(ctx, _act, target)
+
+            cmd = commands.Command(
+                _shortcut,
+                name=act_name,
+                help=f"Send a random {act_name} GIF (optionally targeting a member).",
+            )
+            cmd.cog = self
+            cmd.checks.append(commands.guild_only().predicate)  # type: ignore[arg-type]
+            self.bot.add_command(cmd)
+            self._action_cmds.append(act_name)
+
+    async def cog_unload(self) -> None:
+        for name in self._action_cmds:
+            self.bot.remove_command(name)
+        self._action_cmds.clear()
+
+    async def _send_action(
+        self,
+        source: discord.Interaction | commands.Context,
+        action: str,
+        target: discord.Member | None = None,
+    ) -> None:
+        is_inter = isinstance(source, discord.Interaction)
+        author = source.user if is_inter else source.author
+        key = action.strip().lower().replace(" ", "")
+        meta = ACTION_META.get(key)
+        if not meta:
+            opts = ", ".join(f"`{k}`" for k in sorted(ACTION_META))
+            msg = f"Unknown action `{action}`.\nAvailable actions: {opts}"
+            if is_inter:
+                await source.response.send_message(msg, ephemeral=True)
+            else:
+                await source.reply(msg, delete_after=10, mention_author=False)
+            return
+
+        if is_inter:
+            await source.response.defer()
+
+        endpoint, emoji, with_target_tpl, solo_tpl = meta
+        gif_url, anime_name = await _fetch_action_gif(endpoint)
+        if not gif_url:
+            err = "Couldn't fetch a GIF right now. Please try again in a moment!"
+            if is_inter:
+                await source.followup.send(err, ephemeral=True)
+            else:
+                await source.reply(err, delete_after=6, mention_author=False)
+            return
+
+        if target and target.id != author.id:
+            line = with_target_tpl.format(author=f"**{author.mention}**", target=f"**{target.mention}**")
+        else:
+            line = solo_tpl.format(author=f"**{author.mention}**")
+
+        embed = discord.Embed(
+            description=f"{emoji} {line}",
+            color=discord.Color.magenta(),
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.set_image(url=gif_url)
+        footer = f"Anime: {anime_name} • Requested by {author.name}" if anime_name else f"Requested by {author.name}"
+        embed.set_footer(text=footer, icon_url=author.display_avatar.url)
+
+        if is_inter:
+            await source.followup.send(embed=embed)
+        else:
+            await source.reply(embed=embed, mention_author=False)
+
+    async def _action_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        q = current.strip().lower()
+        matches = [
+            app_commands.Choice(name=f"{meta[1]} {name.title()}", value=name)
+            for name, meta in ACTION_META.items()
+            if not q or q in name
+        ]
+        return matches[:25]
+
+    @app_commands.command(name="action", description="Send a random GIF for an action (hug, slap, pat, bonk, etc.).")
+    @app_commands.describe(
+        action="Action to perform (e.g. hug, slap, pat, kiss, bonk, dance)",
+        target="Optional member to target with the action",
+    )
+    @app_commands.autocomplete(action=_action_autocomplete)
+    @app_commands.guild_only()
+    async def action_cmd(
+        self,
+        interaction: discord.Interaction,
+        action: str,
+        target: discord.Member | None = None,
+    ) -> None:
+        await self._send_action(interaction, action, target)
 
     @app_commands.command(name="rps", description="Challenge someone (or Evermore) to Rock-Paper-Scissors.")
     @app_commands.describe(opponent="Optional member to challenge (leave empty to play vs Evermore)")
@@ -934,6 +1106,25 @@ class Fun(commands.Cog):
         embed.set_footer(text=f"Requested by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
         embed.timestamp = discord.utils.utcnow()
         await ctx.reply(embed=embed, file=render_ship_card(av1, av2, pct), mention_author=False)
+
+    @commands.command(name="action", aliases=["act", "actions"])
+    @commands.guild_only()
+    async def prefix_action(
+        self,
+        ctx: commands.Context,
+        action: str | None = None,
+        target: discord.Member | None = None,
+    ) -> None:
+        if not action or action.strip().lower() in ("list", "help"):
+            opts = ", ".join(f"`{k}`" for k in sorted(ACTION_META))
+            embed = make_embed(
+                "🎭 Action GIF Commands",
+                f"Use `.action <name> [@member]` or directly `.hug @member`, `.slap @member`, etc.\n\n**Available Actions ({len(ACTION_META)}):**\n{opts}",
+                discord.Color.magenta(),
+            )
+            await ctx.reply(embed=embed, mention_author=False)
+            return
+        await self._send_action(ctx, action, target)
 
 
 async def setup(bot: commands.Bot) -> None:
