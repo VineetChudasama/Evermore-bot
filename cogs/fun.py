@@ -19,7 +19,7 @@ TTT_TIMEOUT = 30
 C4_TIMEOUT = 60
 DUEL_ACCEPT_TIMEOUT = 20
 
-# (endpoint, emoji, target_template, solo_template)
+# (otakugifs_endpoint, emoji, target_template, solo_template)
 ACTION_META: dict[str, tuple[str, str, str, str]] = {
     "hug": ("hug", "🫂", "{author} gave {target} a warm hug!", "{author} needs a hug!"),
     "slap": ("slap", "👋", "{author} slapped {target}!", "{author} slapped the air!"),
@@ -27,9 +27,9 @@ ACTION_META: dict[str, tuple[str, str, str, str]] = {
     "kiss": ("kiss", "💋", "{author} kissed {target}!", "{author} blew a kiss!"),
     "cuddle": ("cuddle", "🥰", "{author} cuddled {target}!", "{author} wants cuddles!"),
     "poke": ("poke", "👉", "{author} poked {target}!", "{author} poked around!"),
-    "bonk": ("bonk", "🔨", "{author} bonked {target}!", "{author} bonked themselves!"),
+    "bonk": ("smack", "🔨", "{author} bonked {target}!", "{author} bonked themselves!"),
     "bite": ("bite", "😬", "{author} bit {target}!", "{author} is feeling bitey!"),
-    "highfive": ("highfive", "🙌", "{author} high-fived {target}!", "{author} wants a high five!"),
+    "highfive": ("cheers", "🙌", "{author} high-fived {target}!", "{author} wants a high five!"),
     "wave": ("wave", "👋", "{author} waved at {target}!", "{author} waved hello!"),
     "wink": ("wink", "😉", "{author} winked at {target}!", "{author} winked!"),
     "dance": ("dance", "💃", "{author} danced with {target}!", "{author} is dancing!"),
@@ -39,31 +39,44 @@ ACTION_META: dict[str, tuple[str, str, str, str]] = {
     "smile": ("smile", "😊", "{author} smiled at {target}!", "{author} smiled!"),
     "smug": ("smug", "😏", "{author} looked smugly at {target}!", "{author} is feeling smug!"),
     "tickle": ("tickle", "🤭", "{author} tickled {target}!", "{author} is feeling ticklish!"),
-    "yeet": ("yeet", "🚀", "{author} yeeted {target} into orbit!", "{author} yeeted away!"),
     "punch": ("punch", "👊", "{author} punched {target}!", "{author} threw a punch!"),
     "lick": ("lick", "😛", "{author} licked {target}!", "{author} licked the air!"),
     "facepalm": ("facepalm", "🤦", "{author} facepalmed at {target}!", "{author} facepalmed!"),
     "shrug": ("shrug", "🤷", "{author} shrugged at {target}!", "{author} shrugged!"),
     "sleep": ("sleep", "😴", "{author} fell asleep on {target}!", "{author} is sleepy..."),
-    "angry": ("angry", "😡", "{author} is angry at {target}!", "{author} is furious!"),
+    "angry": ("mad", "😡", "{author} is angry at {target}!", "{author} is furious!"),
     "happy": ("happy", "🥳", "{author} is happy with {target}!", "{author} is super happy!"),
     "stare": ("stare", "👀", "{author} stared at {target}...", "{author} is staring..."),
     "thumbsup": ("thumbsup", "👍", "{author} gave {target} a thumbs up!", "{author} gave a thumbs up!"),
     "handhold": ("handhold", "🤝", "{author} held {target}'s hand!", "{author} wants to hold hands!"),
-    "shoot": ("shoot", "🔫", "{author} shot {target}!", "{author} fired a shot!"),
+    "pinch": ("pinch", "🤏", "{author} pinched {target}!", "{author} pinched the air!"),
+    "nuzzle": ("nuzzle", "💞", "{author} nuzzled {target}!", "{author} wants nuzzles!"),
 }
-WAIFU_PICS_ENDPOINTS = {
-    "hug", "slap", "pat", "kiss", "cuddle", "poke", "bonk", "bite",
-    "highfive", "wave", "wink", "dance", "cry", "blush", "smile",
-    "smug", "yeet", "lick", "happy", "handhold",
-}
+NEKOS_LIFE_ENDPOINTS = {"hug", "slap", "pat", "kiss", "cuddle", "poke", "tickle"}
 
 
 async def _fetch_action_gif(endpoint: str) -> tuple[str | None, str | None]:
-    """Fetch a random GIF URL (and optional anime name) from nekos.best with waifu.pics fallback."""
+    """Fetch a random GIF URL from otakugifs.xyz with nekos.life and nekos.best fallbacks."""
     headers = {"User-Agent": "EvermoreBot/1.0"}
     timeout = aiohttp.ClientTimeout(total=8)
     async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+        try:
+            async with session.get(f"https://api.otakugifs.xyz/gif?reaction={endpoint}") as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("url"):
+                        return str(data["url"]), None
+        except Exception:
+            pass
+        if endpoint in NEKOS_LIFE_ENDPOINTS:
+            try:
+                async with session.get(f"https://nekos.life/api/v2/img/{endpoint}") as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if data.get("url"):
+                            return str(data["url"]), None
+            except Exception:
+                pass
         try:
             async with session.get(f"https://nekos.best/api/v2/{endpoint}") as resp:
                 if resp.status == 200:
@@ -73,15 +86,6 @@ async def _fetch_action_gif(endpoint: str) -> tuple[str | None, str | None]:
                         return str(results[0]["url"]), results[0].get("anime_name")
         except Exception:
             pass
-        if endpoint in WAIFU_PICS_ENDPOINTS:
-            try:
-                async with session.get(f"https://api.waifu.pics/sfw/{endpoint}") as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if data.get("url"):
-                            return str(data["url"]), None
-            except Exception:
-                pass
     return None, None
 
 
@@ -718,14 +722,12 @@ class Fun(commands.Cog):
         self.bot = bot
         self._action_cmds: list[str] = []
 
-    @staticmethod
-    def _make_action_callback(act_name: str):
+    def _make_action_callback(self, act_name: str):
         async def _shortcut(
-            cog_self: "Fun",
             ctx: commands.Context,
             target: discord.Member | None = None,
         ) -> None:
-            await cog_self._send_action(ctx, act_name, target)
+            await self._send_action(ctx, act_name, target)
 
         return _shortcut
 
@@ -738,7 +740,6 @@ class Fun(commands.Cog):
                 name=act_name,
                 help=f"Send a random {act_name} GIF (optionally targeting a member).",
             )
-            cmd.cog = self
             cmd.checks.append(commands.guild_only().predicate)  # type: ignore[arg-type]
             self.bot.add_command(cmd)
             self._action_cmds.append(act_name)
