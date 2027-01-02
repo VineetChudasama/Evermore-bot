@@ -250,6 +250,93 @@ class PollView(discord.ui.View):
         self.add_item(ViewVotersButton())
 
 
+class ProfileMediaView(discord.ui.View):
+    """Toggle between a member's Server Profile and Main Profile avatar/banner."""
+
+    def __init__(
+        self,
+        *,
+        kind: str,
+        display_name: str,
+        tag_str: str,
+        author_icon: str,
+        requester_name: str,
+        requester_icon: str,
+        color: discord.Color,
+        server_url: str | None,
+        main_url: str | None,
+        initial_mode: str,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.kind = kind
+        self.display_name = display_name
+        self.tag_str = tag_str
+        self.author_icon = author_icon
+        self.requester_name = requester_name
+        self.requester_icon = requester_icon
+        self.color = color
+        self.server_url = server_url
+        self.main_url = main_url
+        self.mode = initial_mode
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        noun = "Avatar" if self.kind == "avatar" else "Banner"
+        self.server_btn.label = f"Server {noun}"
+        self.main_btn.label = f"Main {noun}"
+        self.server_btn.disabled = self.server_url is None
+        self.main_btn.disabled = self.main_url is None
+        self.server_btn.style = (
+            discord.ButtonStyle.primary if self.mode == "server" else discord.ButtonStyle.secondary
+        )
+        self.main_btn.style = (
+            discord.ButtonStyle.primary if self.mode == "main" else discord.ButtonStyle.secondary
+        )
+
+    def build_embed(self) -> discord.Embed:
+        is_av = self.kind == "avatar"
+        emoji = "🖼️" if is_av else "🎨"
+        noun = "Avatar" if is_av else "Banner"
+        scope_label = "Server Profile" if self.mode == "server" else "Main Profile"
+        url = self.server_url if self.mode == "server" else self.main_url
+
+        links: list[str] = []
+        if self.server_url:
+            links.append(f"[Server {noun}]({self.server_url})")
+        if self.main_url:
+            links.append(f"[Main {noun}]({self.main_url})")
+
+        embed = make_embed(
+            f"{emoji} {self.display_name}'s {scope_label} {noun}",
+            "  •  ".join(links) if links else "",
+            self.color,
+        )
+        embed.set_author(name=self.tag_str, icon_url=self.author_icon)
+        if url:
+            embed.set_image(url=url)
+        embed.set_footer(text=f"Requested by {self.requester_name}", icon_url=self.requester_icon)
+        embed.timestamp = discord.utils.utcnow()
+        return embed
+
+    @discord.ui.button(label="Server", emoji="🏠", style=discord.ButtonStyle.secondary)
+    async def server_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not self.server_url:
+            await interaction.response.send_message("This user has no server-specific profile media.", ephemeral=True)
+            return
+        self.mode = "server"
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="Main", emoji="🌐", style=discord.ButtonStyle.secondary)
+    async def main_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not self.main_url:
+            await interaction.response.send_message("This user has no main profile media.", ephemeral=True)
+            return
+        self.mode = "main"
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+
 class Utility(commands.Cog):
     """Server and user utility slash commands."""
 
@@ -363,37 +450,114 @@ class Utility(commands.Cog):
         resp_ms = round((time.perf_counter() - t0) * 1000)
         await msg.edit(embed=self._build_ping_embed(ctx.author, ws_ms, resp_ms))
 
+    async def _build_avatar_view(
+        self,
+        guild: discord.Guild | None,
+        target: discord.User | discord.Member,
+        requester: discord.abc.User,
+        scope: str | None = None,
+    ) -> ProfileMediaView:
+        member = target if isinstance(target, discord.Member) else (guild.get_member(target.id) if guild else None)
+        if member is None and guild is not None:
+            try:
+                member = await guild.fetch_member(target.id)
+            except discord.HTTPException:
+                member = None
+        server_url = member.guild_avatar.with_size(1024).url if (member and member.guild_avatar) else None
+        main_asset = target.avatar or target.default_avatar
+        main_url = main_asset.with_size(1024).url if main_asset else None
+        color = member.color if (member and member.color.value != 0) else discord.Color.blurple()
+        if scope == "server" and server_url:
+            mode = "server"
+        elif scope == "main" and main_url:
+            mode = "main"
+        else:
+            mode = "server" if server_url else "main"
+        return ProfileMediaView(
+            kind="avatar",
+            display_name=(member or target).display_name,
+            tag_str=str(target),
+            author_icon=(member or target).display_avatar.url,
+            requester_name=requester.name,
+            requester_icon=requester.display_avatar.url,
+            color=color,
+            server_url=server_url,
+            main_url=main_url,
+            initial_mode=mode,
+        )
+
+    async def _build_banner_view(
+        self,
+        guild: discord.Guild | None,
+        target: discord.User | discord.Member,
+        requester: discord.abc.User,
+        scope: str | None = None,
+    ) -> tuple[ProfileMediaView | None, str]:
+        member = target if isinstance(target, discord.Member) else (guild.get_member(target.id) if guild else None)
+        if guild is not None:
+            try:
+                member = await guild.fetch_member(target.id)
+            except discord.HTTPException:
+                pass
+        fetched = await self.bot.fetch_user(target.id)
+        server_url = member.guild_banner.with_size(1024).url if (member and member.guild_banner) else None
+        main_url = fetched.banner.with_size(1024).url if fetched.banner else None
+        if not server_url and not main_url:
+            return None, fetched.display_name
+        if scope == "server":
+            if not server_url:
+                return None, f"{fetched.display_name} does not have a server-specific banner."
+            mode = "server"
+        elif scope == "main":
+            if not main_url:
+                return None, f"{fetched.display_name} does not have a main profile banner."
+            mode = "main"
+        else:
+            mode = "server" if server_url else "main"
+        color = member.color if (member and member.color.value != 0) else discord.Color.blurple()
+        return (
+            ProfileMediaView(
+                kind="banner",
+                display_name=(member or fetched).display_name,
+                tag_str=str(fetched),
+                author_icon=(member or fetched).display_avatar.url,
+                requester_name=requester.name,
+                requester_icon=requester.display_avatar.url,
+                color=color,
+                server_url=server_url,
+                main_url=main_url,
+                initial_mode=mode,
+            ),
+            "",
+        )
+
     @commands.command(name="avatar", aliases=["av", "pfp"])
-    async def prefix_avatar(self, ctx: commands.Context, user: discord.Member | None = None) -> None:
+    async def prefix_avatar(
+        self,
+        ctx: commands.Context,
+        user: discord.Member | discord.User | None = None,
+        scope: str | None = None,
+    ) -> None:
         target = user or ctx.author
-        display_url = target.display_avatar.with_size(1024).url
-        links = [f"[Display Avatar]({display_url})"]
-        if isinstance(target, discord.Member) and target.guild_avatar and target.avatar:
-            links.append(f"[Global Avatar]({target.avatar.with_size(1024).url})")
-        color = target.color if isinstance(target, discord.Member) and target.color.value != 0 else discord.Color.blurple()
-        embed = make_embed(f"🖼️ {target.display_name}'s Avatar", "  •  ".join(links), color)
-        embed.set_author(name=str(target), icon_url=display_url)
-        embed.set_image(url=display_url)
-        embed.set_footer(text=f"Requested by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
-        embed.timestamp = discord.utils.utcnow()
-        await ctx.reply(embed=embed, mention_author=False)
+        sc = scope.lower() if scope and scope.lower() in ("server", "main") else None
+        view = await self._build_avatar_view(ctx.guild, target, ctx.author, sc)
+        await ctx.reply(embed=view.build_embed(), view=view, mention_author=False)
 
     @commands.command(name="banner")
-    async def prefix_banner(self, ctx: commands.Context, user: discord.User | None = None) -> None:
-        fetched = await self.bot.fetch_user((user or ctx.author).id)
-        if not fetched.banner:
-            await ctx.reply(
-                embed=make_embed("No Banner Found", f"**{fetched.display_name}** does not have a profile banner.", discord.Color.dark_grey()),
-                mention_author=False,
-            )
+    async def prefix_banner(
+        self,
+        ctx: commands.Context,
+        user: discord.Member | discord.User | None = None,
+        scope: str | None = None,
+    ) -> None:
+        target = user or ctx.author
+        sc = scope.lower() if scope and scope.lower() in ("server", "main") else None
+        view, err = await self._build_banner_view(ctx.guild, target, ctx.author, sc)
+        if not view:
+            msg = err if "does not have" in err else f"**{err}** does not have a server or main profile banner."
+            await ctx.reply(embed=make_embed("No Banner Found", msg, discord.Color.dark_grey()), mention_author=False)
             return
-        banner_url = fetched.banner.with_size(1024).url
-        embed = make_embed(f"🎨 {fetched.display_name}'s Banner", f"[Download Banner (1024px)]({banner_url})", discord.Color.blurple())
-        embed.set_author(name=str(fetched), icon_url=fetched.display_avatar.url)
-        embed.set_image(url=banner_url)
-        embed.set_footer(text=f"Requested by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
-        embed.timestamp = discord.utils.utcnow()
-        await ctx.reply(embed=embed, mention_author=False)
+        await ctx.reply(embed=view.build_embed(), view=view, mention_author=False)
 
     @commands.command(name="membercount", aliases=["mc"])
     @commands.guild_only()
@@ -483,68 +647,65 @@ class Utility(commands.Cog):
             prefix = settings.get("command_prefix") or "!"
         await interaction.response.send_message(embed=self._build_botinfo_embed(interaction.user, prefix))
 
-    @app_commands.command(name="avatar", description="View a user's profile picture.")
-    @app_commands.describe(user="The member whose avatar you want to view")
+    @app_commands.command(name="avatar", description="View a user's server or main profile picture.")
+    @app_commands.describe(
+        user="The member whose avatar you want to view",
+        scope="Show Server Profile or Main Profile avatar",
+    )
+    @app_commands.choices(
+        scope=[
+            app_commands.Choice(name="Server Profile", value="server"),
+            app_commands.Choice(name="Main Profile", value="main"),
+        ]
+    )
     async def avatar(
         self,
         interaction: discord.Interaction,
         user: discord.Member | None = None,
+        scope: app_commands.Choice[str] | None = None,
     ) -> None:
         target = user or interaction.user
-        display_url = target.display_avatar.with_size(1024).url
-        links = [f"[Display Avatar]({display_url})"]
-        if isinstance(target, discord.Member) and target.guild_avatar and target.avatar:
-            links.append(f"[Global Avatar]({target.avatar.with_size(1024).url})")
-
-        color = (
-            target.color
-            if isinstance(target, discord.Member) and target.color.value != 0
-            else discord.Color.blurple()
+        view = await self._build_avatar_view(
+            interaction.guild,
+            target,
+            interaction.user,
+            scope.value if scope else None,
         )
-        embed = make_embed(f"🖼️ {target.display_name}'s Avatar", "  •  ".join(links), color)
-        embed.set_author(name=str(target), icon_url=display_url)
-        embed.set_image(url=display_url)
-        embed.set_footer(
-            text=f"Requested by {interaction.user.name}",
-            icon_url=interaction.user.display_avatar.url,
-        )
-        embed.timestamp = discord.utils.utcnow()
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(embed=view.build_embed(), view=view)
 
-    @app_commands.command(name="banner", description="View a user's profile banner.")
-    @app_commands.describe(user="The user whose banner you want to view")
+    @app_commands.command(name="banner", description="View a user's server or main profile banner.")
+    @app_commands.describe(
+        user="The user whose banner you want to view",
+        scope="Show Server Profile or Main Profile banner",
+    )
+    @app_commands.choices(
+        scope=[
+            app_commands.Choice(name="Server Profile", value="server"),
+            app_commands.Choice(name="Main Profile", value="main"),
+        ]
+    )
     async def banner(
         self,
         interaction: discord.Interaction,
         user: discord.User | None = None,
+        scope: app_commands.Choice[str] | None = None,
     ) -> None:
-        target_id = (user or interaction.user).id
-        fetched = await self.bot.fetch_user(target_id)
-        if not fetched.banner:
-            await interaction.response.send_message(
-                embed=make_embed(
-                    "No Banner Found",
-                    f"**{fetched.display_name}** does not have a profile banner.",
-                    discord.Color.dark_grey(),
-                ),
+        target = user or interaction.user
+        await interaction.response.defer()
+        view, err = await self._build_banner_view(
+            interaction.guild,
+            target,
+            interaction.user,
+            scope.value if scope else None,
+        )
+        if not view:
+            msg = err if "does not have" in err else f"**{err}** does not have a server or main profile banner."
+            await interaction.followup.send(
+                embed=make_embed("No Banner Found", msg, discord.Color.dark_grey()),
                 ephemeral=True,
             )
             return
-
-        banner_url = fetched.banner.with_size(1024).url
-        embed = make_embed(
-            f"🎨 {fetched.display_name}'s Banner",
-            f"[Download Banner (1024px)]({banner_url})",
-            discord.Color.blurple(),
-        )
-        embed.set_author(name=str(fetched), icon_url=fetched.display_avatar.url)
-        embed.set_image(url=banner_url)
-        embed.set_footer(
-            text=f"Requested by {interaction.user.name}",
-            icon_url=interaction.user.display_avatar.url,
-        )
-        embed.timestamp = discord.utils.utcnow()
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=view.build_embed(), view=view)
 
     @app_commands.command(name="userinfo", description="View detailed info about a member.")
     @app_commands.describe(user="The member to inspect")
