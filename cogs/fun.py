@@ -718,21 +718,23 @@ class Fun(commands.Cog):
         self.bot = bot
         self._action_cmds: list[str] = []
 
+    @staticmethod
+    def _make_action_callback(act_name: str):
+        async def _shortcut(
+            cog_self: "Fun",
+            ctx: commands.Context,
+            target: discord.Member | None = None,
+        ) -> None:
+            await cog_self._send_action(ctx, act_name, target)
+
+        return _shortcut
+
     async def cog_load(self) -> None:
         for act_name in ACTION_META:
             if self.bot.get_command(act_name):
                 continue
-
-            async def _shortcut(
-                ctx: commands.Context,
-                target: discord.Member | None = None,
-                *,
-                _act: str = act_name,
-            ) -> None:
-                await self._send_action(ctx, _act, target)
-
             cmd = commands.Command(
-                _shortcut,
+                self._make_action_callback(act_name),
                 name=act_name,
                 help=f"Send a random {act_name} GIF (optionally targeting a member).",
             )
